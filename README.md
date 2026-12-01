@@ -4,8 +4,10 @@ Community reverse-engineering research and open-source companion tooling for the
 
 > **Disclaimer:** This repository is an independent, unofficial interoperability and research project by hardware owners. It does not distribute proprietary firmware, APKs, or copyrighted manuals.
 
-> **⚠️ Caution Before Accepting Official OTA Updates:**
-> As of `V26.10.28.04` and `V26.11.19.01`, `md_upgrade` does not yet enforce RSA package signatures, and `vbmeta.img` (AVB 1.0) only covers `boot` and `system` (not `mondo.img`). Future official OTA updates from Mondo Robotics **could** close these doors—for example, by enabling RSA signature verification in `md_upgrade`, extending verified boot / integrity checks to `mondo.img`, locking down the local HTTP/Zenoh OTA endpoints, or removing debug/autostart hooks (`authorized_debug_profile` / `md_app_autostart.conf`).
+> **⚠️ Caution Before Customizing or Accepting Official OTA Updates:**
+> - **V26.11+ `mondo.img` `dm-verity` / `shared_blocks`:** Newer `V26.11+` builds can ship `mondo.img` with `shared_blocks` (`RO_COMPAT 0x4000`) and/or `dm-verity` protection (`vbmeta.img`). Modifying `mondo.img` in-place on a `dm-verity` slot—or mixing a `shared_blocks` `mondo.img` with a `system.img` that mounts `/md` read-write—will prevent `/md` from mounting at boot. `tools/customize_fw.py` now refuses to patch `mondo.img` when `dm-verity` or `shared_blocks` is detected (for `V26.11+` root access, see [BeniBust](https://github.com/a-bissell/BeniBust) which targets the unsigned `hbre` partition instead).
+> - **V26.10.x unconditional `ota_tool -b`:** Firmware up to `V26.10.x` runs `ota_tool -b` unconditionally in `S99ota_update_check.sh` (without `/run/lz100-mondo-apps-ready` gating), which commits a broken slot and disables U-Boot A/B rollback if `/md` fails to mount.
+> - **Future OTAs:** Future official OTA updates from Mondo Robotics **could** close remaining doors (e.g., enabling RSA signature verification in `md_upgrade`, locking down local HTTP/Zenoh OTA endpoints, or removing debug/autostart hooks).
 >
 > If you want to keep your Beni customizable, **think twice before accepting automatic OTA updates**, archive a backup of your current firmware first (`tools/fetch_ota.py`), and inspect new releases before flashing them. Also note that `customize_fw.py` has been verified offline and via loopback tests, and has not yet been tested on live hardware—use at your own risk!
 
@@ -37,3 +39,7 @@ Community reverse-engineering research and open-source companion tooling for the
 - [x] Full Dart AOT (`libapp.so`) & native (`libmondo_native.so`) protocol schema recovery
 - [x] Firmware package container & X5/A3 OS inspection (`V26.10.28.04`, `V26.11.19.01`, `sisyphus` debug)
 - [x] Standalone UCP + Zenoh-over-UCP + TUS 1.0.0 OTA controller (`tools/ucp_bridge.py`, `tools/ota_client.py`, verified via `uv run tests/test_standalone_ota.py`)
+
+## Credits & Acknowledgments
+
+- **[a-bissell/BeniBust](https://github.com/a-bissell/BeniBust)** — Special thanks to [@a-bissell](https://github.com/a-bissell) for warning us about bricking hazards in the `mondo.img` patching flow and for pioneering the hardware-verified `hbre` root approach, `dm-verity`/`shared_blocks` detection, and `S99ota_update_check.sh` slot-commit gating analysis on `V26.11` hardware.

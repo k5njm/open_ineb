@@ -47,6 +47,22 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
 
+_TOOLS_DIR = pathlib.Path(__file__).resolve().parent
+if str(_TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(_TOOLS_DIR))
+
+from fw_safety import (  # noqa: E402
+    SafetyValidationError,
+    check_slot_commit_gating,
+    detect_package_version,
+    inspect_ext4_superblock,
+    parse_md_mount_rw,
+    parse_vbmeta,
+    verify_aarch64_elf_header,
+    verify_ota_package,
+    write_zip_entry_with_mode,
+)
+
 console = Console()
 
 STOCK_AUTOSTART_SERVICES = [
@@ -83,6 +99,7 @@ class CustomizationConfig:
     ssh_port: int = 2222
     enable_adb: bool = True
     adb_pubkey: str | None = None
+    allow_ungated_slot_commit: bool = False
     upload_ota: bool = False
     robot_ip: str = "192.168.7.1"
     robot_ota_port: int = 8080
@@ -286,8 +303,9 @@ def run_tui(args: argparse.Namespace) -> CustomizationConfig:
         ).ask():
             adb_pubkey = default_adb_pub.read_text().strip()
 
-    # 5. Output paths
-    default_out = pathlib.Path(args.output) if args.output else input_zip.with_name(f"open_ineb_{input_zip.name}")
+    # 5. Output paths (md_upgrade expects V<version>_*.zip)
+    detected_ver = detect_package_version(input_zip)
+    default_out = pathlib.Path(args.output) if args.output else input_zip.with_name(f"V{detected_ver}_open_ineb.zip")
     out_str = questionary.text("Output custom OTA ZIP path:", default=str(default_out)).ask()
     output_zip = pathlib.Path(out_str).expanduser().resolve()
     keys_out_dir = output_zip.parent / f"{output_zip.stem}_keys"
@@ -351,17 +369,80 @@ def repack_firmware(cfg: CustomizationConfig) -> None:
             x5_zip_path = tmp_dir / x5_name
             ozf.extract(x5_name, tmp_dir)
 
-        # 2. Extract X5 inner archive (data.json, gpt.conf, ota_process, mondo.img)
+        # 2. Extract X5 inner archive (data.json, gpt.conf, ota_process, mondo.img + optional vbmeta/system for safety checks)
         console.print("[blue]Extracting X5 mondo.img and metadata...[/blue]")
         with zipfile.ZipFile(x5_zip_path, "r") as xzf:
+            x5_names = set(xzf.namelist())
             for req_file in ["data.json", "gpt.conf", "ota_process", "mondo.img"]:
-                if req_file not in xzf.namelist():
+                if req_file not in x5_names:
                     raise RuntimeError(f"Missing {req_file} inside {x5_name}")
                 xzf.extract(req_file, x5_dir)
+            for opt_file in ["vbmeta.img", "system.img"]:
+                if opt_file in x5_names:
+                    xzf.extract(opt_file, x5_dir)
+
+        # 2a. Anti-brick pre-flight checks on vbmeta.img, mondo.img, and system.img
+        verify_aarch64_elf_header((x5_dir / "ota_process").read_bytes()[:64], "0300/ota_process")
+
+        with (x5_dir / "mondo.img").open("rb") as mfp:
+            mondo_feats = inspect_ext4_superblock(mfp)
+        if mondo_feats.shared_blocks:
+            raise SafetyValidationError(
+                "Refusing to patch mondo.img: superblock has shared_blocks (RO_COMPAT 0x4000, read-only deduplicated ext4). "
+                "In-place debugfs/e2fsck modification or rw mounting will break /md at boot. "
+                "For V26.11+ dm-verity/shared_blocks builds, target the unsigned hbre partition instead."
+            )
+
+        vbmeta_path = x5_dir / "vbmeta.img"
+        if vbmeta_path.exists():
+            vb_info = parse_vbmeta(vbmeta_path.read_bytes())
+            if vb_info.mondo_covered:
+                raise SafetyValidationError(
+                    "Refusing to patch mondo.img: vbmeta.img covers 'mondo' with AVB/dm-verity. "
+                    "Modifying mondo.img without re-signing vbmeta.img causes dm-verity-corrupted at boot."
+                )
+
+        def _docker_debugfs_cat(img_name: str, inner_path: str) -> str | None:
+            cmd = [
+                "docker", "run", "--rm",
+                "-v", f"{x5_dir}:/x5:ro",
+                "alpine", "sh", "-c",
+                f"apk add -q e2fsprogs >/dev/null && debugfs -R 'cat {inner_path}' /x5/{img_name} 2>/dev/null",
+            ]
+            r = subprocess.run(cmd, capture_output=True, text=True)
+            return r.stdout if r.returncode == 0 and r.stdout else None
+
+        if (x5_dir / "system.img").exists():
+            for verity_marker in ("/etc/lz100-mondo-verity.conf", "/etc/lz100-mondo-avb"):
+                if _docker_debugfs_cat("system.img", verity_marker) is not None:
+                    raise SafetyValidationError(
+                        f"Refusing to patch mondo.img: system.img contains {verity_marker} (dm-verity enabled for /md)."
+                    )
+            fstab_text = _docker_debugfs_cat("system.img", "/etc/hb-fstab")
+            md_rw = parse_md_mount_rw(fstab_text)
+            if md_rw is False:
+                raise SafetyValidationError(
+                    "Refusing to patch mondo.img: system.img /etc/hb-fstab mounts /md read-only."
+                )
+            s99_text = _docker_debugfs_cat("system.img", "/etc/init.d/S99ota_update_check.sh")
+            gate_state = check_slot_commit_gating(s99_text)
+            if gate_state == "ungated" and not cfg.allow_ungated_slot_commit:
+                raise SafetyValidationError(
+                    "Target system.img runs `ota_tool -b` unconditionally in /etc/init.d/S99ota_update_check.sh "
+                    "(without /run/lz100-mondo-apps-ready gating). A failed /md boot will still commit the "
+                    "broken slot and disable U-Boot A/B rollback. Pass --allow-ungated-slot-commit if you "
+                    "explicitly accept this risk."
+                )
 
         # 3. Prepare staged files to inject into mondo.img
         (stage_dir / "md_open_ineb_init").write_text(build_init_script(cfg), encoding="utf-8")
-        autostart_lines = list(STOCK_AUTOSTART_SERVICES) + ["md_open_ineb_init"]
+        existing_autostart = _docker_debugfs_cat("mondo.img", "/etc/.config/md_app_autostart.conf")
+        if existing_autostart:
+            autostart_lines = [ln.strip() for ln in existing_autostart.splitlines() if ln.strip()]
+        else:
+            autostart_lines = list(STOCK_AUTOSTART_SERVICES)
+        if "md_open_ineb_init" not in autostart_lines:
+            autostart_lines.append("md_open_ineb_init")
         (stage_dir / "md_app_autostart.conf").write_text("\n".join(autostart_lines) + "\n", encoding="utf-8")
 
         if cfg.root_password_hash:
@@ -428,9 +509,12 @@ def repack_firmware(cfg: CustomizationConfig) -> None:
             "-v", f"{x5_dir}:/x5",
             "-v", f"{stage_dir}:/stage:ro",
             "alpine", "sh", "-c",
-            "apk add -q e2fsprogs e2fsprogs-extra >/dev/null && "
-            "debugfs -w -f /stage/cmds.debugfs /x5/mondo.img && "
-            "e2fsck -fy /x5/mondo.img || [ $? -le 2 ]",
+            "set -e; apk add -q e2fsprogs e2fsprogs-extra >/dev/null; "
+            "debugfs -w -f /stage/cmds.debugfs /x5/mondo.img; "
+            "set +e; e2fsck -fy /x5/mondo.img; rc=$?; set -e; "
+            "if [ $rc -gt 2 ]; then exit $rc; fi; "
+            "debugfs -R 'stat /bin/md_open_ineb_init' /x5/mondo.img >/dev/null; "
+            "debugfs -R 'stat /etc/.config/md_app_autostart.conf' /x5/mondo.img >/dev/null",
         ]
         res = subprocess.run(docker_cmd, capture_output=True, text=True)
         if res.returncode != 0:
@@ -455,12 +539,19 @@ def repack_firmware(cfg: CustomizationConfig) -> None:
         }
         (x5_dir / "data.json").write_text(json.dumps(data_json, indent=4), encoding="utf-8")
 
-        # 6. Repack inner X5 0300 ZIP
+        # 6. Repack inner X5 0300 ZIP (preserving +x on ota_process)
         custom_x5_path = tmp_dir / x5_name
         console.print(f"[blue]Repacking {x5_name} (mondo-only)...[/blue]")
         with zipfile.ZipFile(custom_x5_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1) as nzf:
-            for fn in ["gpt.conf", "data.json", "ota_process", "mondo.img"]:
+            for fn in ["gpt.conf", "data.json", "mondo.img"]:
                 nzf.write(x5_dir / fn, arcname=fn)
+            write_zip_entry_with_mode(
+                nzf,
+                x5_dir / "ota_process",
+                "ota_process",
+                mode=0o100755,
+                compress_type=zipfile.ZIP_DEFLATED,
+            )
 
         x5_size = custom_x5_path.stat().st_size
         x5_sha256 = sha256_file(custom_x5_path)
@@ -490,6 +581,10 @@ def repack_firmware(cfg: CustomizationConfig) -> None:
             fzf.writestr(cfg_name, custom_manifest.encode("utf-8"))
             fzf.write(custom_x5_path, arcname=x5_name)
 
+        report = verify_ota_package(cfg.output_zip)
+        for w in report.warnings:
+            console.print(f"[yellow]Warning:[/yellow] {w}")
+
         outer_sha = sha256_file(cfg.output_zip)
         console.print(
             Panel.fit(
@@ -501,20 +596,6 @@ def repack_firmware(cfg: CustomizationConfig) -> None:
                 border_style="green",
             )
         )
-
-
-def _detect_zip_version(zip_path: pathlib.Path) -> str:
-    try:
-        with zipfile.ZipFile(zip_path, "r") as zf:
-            for name in zf.namelist():
-                if name.endswith(".toml") or name == "config":
-                    text = zf.read(name).decode("utf-8", errors="replace")
-                    m = re.search(r"version\s*=\s*['\"]([^'\"]+)['\"]", text)
-                    if m:
-                        return m.group(1)
-    except Exception:
-        pass
-    return "26.10.28.04"
 
 
 def upload_local_ota(
@@ -529,6 +610,17 @@ def upload_local_ota(
     trigger_install: bool = True,
     chunk_size: int = 2 * 1024 * 1024,
 ) -> None:
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        has_manifest = any(n.endswith(".cfg.plain.unsign") for n in zf.namelist())
+    if has_manifest:
+        report = verify_ota_package(zip_path)
+        if report.mondo_shared_blocks or report.mondo_vbmeta_covered:
+            raise SafetyValidationError(
+                "Refusing to upload OTA: mondo.img is shared_blocks or vbmeta-covered."
+            )
+        for w in report.warnings:
+            console.print(f"[yellow]Warning:[/yellow] {w}")
+
     tools_dir = pathlib.Path(__file__).resolve().parent
     if str(tools_dir) not in sys.path:
         sys.path.insert(0, str(tools_dir))
@@ -536,7 +628,7 @@ def upload_local_ota(
     from rich.progress import BarColumn, DownloadColumn, Progress, TransferSpeedColumn
 
     total_size = zip_path.stat().st_size
-    version = _detect_zip_version(zip_path)
+    version = detect_package_version(zip_path)
 
     if grant_token:
         # Manual token override: skip Zenoh START handshake and upload via TUS 1.0.0 directly
@@ -678,6 +770,12 @@ def main() -> int:
     parser.add_argument("--gen-client-key", action="store_true", help="Generate Beni Ed25519 client keypair")
     parser.add_argument("--enable-adb", action="store_true", help="Enable USB-C ADB (remove authorized_debug_profile)")
     parser.add_argument("--adb-pubkey-file", type=pathlib.Path, help="Optional adbkey.pub file")
+    parser.add_argument(
+        "--allow-ungated-slot-commit",
+        action="store_true",
+        help="Allow building when S99ota_update_check.sh runs `ota_tool -b` unconditionally (disables A/B rollback on broken /md)",
+    )
+    parser.add_argument("--verify", type=pathlib.Path, help="Verify an existing OTA ZIP for anti-brick safety without uploading")
     parser.add_argument("--upload", action="store_true", help="Upload built OTA ZIP to Beni over local Wi-Fi")
     parser.add_argument("--upload-only", type=pathlib.Path, help="Upload an existing OTA ZIP without rebuilding")
     parser.add_argument("--upgrade-id", default=None, help="Optional Upgrade UUID override")
@@ -689,6 +787,21 @@ def main() -> int:
     parser.add_argument("--zenoh-mode", choices=["peer", "client"], default="peer", help="Zenoh session mode (default: peer)")
     parser.add_argument("--no-install", action="store_true", help="Upload ZIP without sending INSTALL command")
     args = parser.parse_args()
+
+    if args.verify:
+        report = verify_ota_package(args.verify.expanduser().resolve())
+        console.print(
+            Panel.fit(
+                f"[bold green]OTA package passed anti-brick checks[/bold green]\n"
+                f"Version:             {report.package_version}\n"
+                f"mondo shared_blocks: {report.mondo_shared_blocks}\n"
+                f"mondo vbmeta:        {report.mondo_vbmeta_covered}",
+                border_style="green",
+            )
+        )
+        for w in report.warnings:
+            console.print(f"[yellow]Warning:[/yellow] {w}")
+        return 0
 
     if args.upload_only:
         upload_local_ota(
@@ -719,6 +832,7 @@ def main() -> int:
             ssh_port=args.ssh_port,
             enable_adb=args.enable_adb,
             adb_pubkey=args.adb_pubkey_file.expanduser().read_text().strip() if args.adb_pubkey_file else None,
+            allow_ungated_slot_commit=args.allow_ungated_slot_commit,
             upload_ota=args.upload,
             robot_ip=args.robot_ip,
         )
