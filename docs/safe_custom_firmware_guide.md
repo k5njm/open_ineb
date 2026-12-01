@@ -12,7 +12,9 @@ Parsing `vbmeta.img` (AVB 1.0, RSA-2048 `algo=1`, `flags=0x0`, `rollback_index=0
 2. **Hashtree descriptor (Tag 1):** `system` (`sha1`)
 3. **Kernel cmdline descriptor (Tag 3):** `dm-mod.create="dm-verity,,,ro,... $(SYSTEM_PART) ... restart_on_corruption"`
 
-**Critical finding:** **`mondo_a` / `mondo_b` (1.0 GB ext4 mounted RW at `/md`) is NOT covered by `vbmeta.img` or `dm-verity`.** Neither is `hbre_a` / `hbre_b`.
+**Critical finding (`V26.10.28.04` vs `V26.11+`):**
+- On `V26.10.28.04`, `mondo_a` / `mondo_b` (1.0 GB ext4 mounted RW at `/md`) is not covered by `vbmeta.img` or `dm-verity`.
+- **However, on `V26.11+` builds (`dm-verity` / `shared_blocks`):** `mondo.img` may be built with `shared_blocks` (`RO_COMPAT 0x4000`, read-only deduplicated ext4) and/or covered by `dm-verity` (`/etc/lz100-mondo-verity.conf`, `/etc/lz100-mondo-avb`, `vbmeta.img`). Modifying `mondo.img` in-place when `dm-verity` or `shared_blocks` is active—or pairing a `shared_blocks` `mondo.img` with a `system.img` whose `/etc/hb-fstab` mounts `/md` `rw`—causes `/md` to fail to mount at boot. For `V26.11+`, use the unsigned `hbre` partition approach (see [a-bissell/BeniBust](https://github.com/a-bissell/BeniBust)). `tools/customize_fw.py` automatically checks for and refuses `dm-verity` / `shared_blocks` `mondo.img` targets.
 
 ### 1.2 What `ota_process` (`/usr/hobot/bin/ota_tool`) Checks
 Analysis of `ota_process` (unstripped AArch64 ELF with DWARF debug info) via `rea` shows:
@@ -75,8 +77,8 @@ Instead of building a full custom OS on day one, make the **smallest possible, r
    - `ota_process` copies the untouched, signed `uboot`/`vbmeta`/`boot`/`system`/`hbre` to the inactive slot, flashes only your modified `mondo.img` to the inactive slot, and switches slots.
    - Your original stock slot remains **100% intact** on eMMC.
 
-> [!IMPORTANT]
-> **Watch out for one subtlety:** `S99ota_update_check.sh` lives in `system.img`, not `mondo.img`. That means even if a custom `mondo.img` fails to start Mondo daemons, `system.img` will still boot and mark the new slot successful. That is why **Phase 1 must keep `md_upgrade` and `md_netmanager` intact and enable `sshd` + `adbd` first**—once you have root shell access over SSH/ADB, you can inspect logs, back up `/private`, and switch A/B slots manually via `/usr/hobot/bin/ota_tool` at any time.
+> [!WARNING]
+> **Critical Bricking Hazard on `V26.10.x` (`S99ota_update_check.sh`):** `S99ota_update_check.sh` lives in `system.img`, not `mondo.img`. On firmware up to `V26.10.x`, it runs `/usr/hobot/bin/ota_tool -b` **unconditionally** (without checking `/run/lz100-mondo-apps-ready`, which was added in `V26.11.19.01`). That means if a custom `mondo.img` fails to mount `/md` or start `md_netmanager`/`md_upgrade`/`sshd`, `system.img` still boots and **permanently commits the broken slot as `successful_boot=1`**, disabling U-Boot A/B auto-rollback. `tools/customize_fw.py` checks `S99ota_update_check.sh` and blocks ungated builds unless `--allow-ungated-slot-commit` is explicitly passed.
 
 ### Phase 2: Full Backup & Iterative Open-Source Development
 Once SSH/ADB is live:

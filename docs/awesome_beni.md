@@ -15,4 +15,5 @@ A curated community list of official open-source projects, 3D-printable accessor
 - **[MakerWorld — Beni Parts Collection](https://makerworld.com/en/collections/37985353-beni-parts)** — Community-designed 3D-printable parts, head/lens bumpers, mounts, and accessories for Beni.
 
 ## Community Research & Tooling
+- **[BeniBust (a-bissell/BeniBust)](https://github.com/a-bissell/BeniBust)** *(Apache-2.0)* — Hardware-verified owner root jailbreak for Beni (`LZ110`) running `V26.11` firmware via the unsigned `hbre` partition, with built-in `dm-verity` / `shared_blocks` / `S99ota_update_check.sh` anti-brick verification, `md_upgrade` artifact retrieval, and key-only root SSH.
 - **[open_ineb](https://github.com/k5njm/open_ineb)** — Reverse-engineering documentation (hardware, firmware, BLE, UCP + Zenoh-over-UCP, 434 `.proto` schemas), firmware OTA archiver (`tools/fetch_ota.py`), and standalone custom `mondo.img` TUI builder/uploader (`tools/customize_fw.py`).
