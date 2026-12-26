@@ -33,6 +33,7 @@ Community reverse-engineering research and open-source companion tooling for the
 - [Standalone Local OTA Uploader (`tools/ota_client.py`)](tools/ota_client.py) — Standalone UCP + Zenoh-over-UCP + TUS 1.0.0 CLI & library (`tools/ucp_bridge.py`, `tools/ota_proto.py`) to upload and trigger stock or Latchkey OTA ZIPs without the official Mondo app.
 - [Firmware Safety Inspector (`tools/fw_safety.py`)](tools/fw_safety.py) — Offline AVB `vbmeta.img`, ext4 `shared_blocks`, `dm-verity`, and `S99ota_update_check.sh` slot-commit gating checker.
 - [Native Steam Deck FPV Controller (`deck_controller/`)](docs/steam_deck_controller.md) — Zero-compile 1280×800 Steam Deck / macOS FPV HUD (`pygame-ce` + PyAV + `eclipse-zenoh`) with live H.265/H.264 video, gamepad + back-paddle controls, **Beni Voice (offline TTS + Steam Deck On-Screen Keyboard)**, local `:8084` media gallery, and a built-in `--mock` Beni simulator.
+- [Live 3-Camera, Depth & Perception HUD Viewer (`cam_viewer/`)](cam_viewer/README.md) — Zero-interference, read-only SSH live viewer streaming Front Gimbal H.265 (`SC532HS`), Stereo Left/Right raw Y8 (`SC035HGS` via `/dev/mem`), BPU Depth Map, IMU attitude horizon HUD, VIO world pose, person/target bounding boxes, COCO pose skeleton, and hand/gesture landmarks.
 - **Owner Root Access → [a-bissell/Latchkey](https://github.com/a-bissell/Latchkey)** *(formerly `BeniBust`)* — Hardware-verified `hbre` root tool for `V26.11.19.01` (`open_ineb` retired its earlier untested `mondo.img` patcher in favor of `Latchkey`).
 
 ## Status
