@@ -33,8 +33,26 @@ Inspecting `/md/bin/md_upgrade` (Rust binary) in **both `V26.10.28.04` and `V26.
   - `"Plain package processed successfully"`
 - Official production builds (`V26.10.28.04`, `V26.11.19.01`) ship as `*.plain.unsign` with `enable_security: false`.
 
+### 1.4 `V26.12.22.61` ("U3 Transition Package" / SK3 + `Full7` + Anti-Rollback eFuse Lockdown)
+
+Auditing the `V26.12.22.61` (`U3过渡包`) transition bundle (`bootstrap.user_ota.zip` + `normal.user_ota.zip`, queried with `transition_bundle_schema: 1`) reveals a major security transition from earlier `.plain.unsign` releases:
+
+1. **Two-Stage Transition Bundle:**
+   - **Stage 1 (`bootstrap.user_ota.zip`, `V26.12.22.98`, `.plain.unsign`, 63.4 MB):** Accepted by stock `V26.09`–`V26.11` `md_upgrade`. Its `ota_process` is a bash launcher (`handoff.sh`, `follow-on.sh`) that verifies stock cohort hashes (`U1`–`U2.6`) and runs `md_upgrade.new` live in a private mount namespace (`ro-runtime` on read-only `/md`) alongside `libkeymanager_ca.so.0`, `/md/etc/ota-k1-public.pem`, and `/md/etc/ota-legacy.json`.
+   - **Stage 2 (`normal.user_ota.zip`, `V26.12.22.61`, `.secure.sign`, 1053 MB):** Every module (`0300` X5, `0301` A3, all MCUs) is **SK3 encrypted** (64 KiB chunked AES-256-GCM; 16-byte GCM tag per chunk) with `ota-security.bin` (`OTAD` v3) + 512-byte RSA-4096 `ota-security.bin.signature` and `[extensions.x5_bsp] schema = 2` (`signature_hex`).
+2. **Real Cryptographic Verification & Hardware Key Storage (ARM TrustZone / OP-TEE):**
+   - `md_upgrade.new` replaces the old `"not yet implemented"` stubs with real `libcrypto.so.1.1` (`RSA_verify`) and `libkeymanager_ca.so.0` (OP-TEE `TEEC_InvokeCommand` + `libefuse.so.1`) calls.
+   - The Horizon X5 uses **ARM TrustZone (OP-TEE OS)** with eFuse-backed HUK and eMMC RPMB (`xkm_read_rpmb_rollback`/`xkm_write_rpmb_rollback`). The robot's factory P-256 device private key stays sealed inside OP-TEE Secure World.
+   - For SK3 decryption on `V26.09`–`V26.11` (`xkm_legacy_ota_open`), `libkeymanager_ca.so.0` verifies `ota-security.bin.signature` and the 675-byte cloud-fetched `ota-device-envelope.bin` against `ota-k1-public.pem`, asks the OP-TEE TA (`xkm_ecdh_ble`) to compute the ECDH shared secret using the sealed device key, derives the unwrap key via HKDF-SHA256 (`HMAC`), unwraps the firmware AES-256-GCM key (`gcm_open`), and decrypts 64 KiB chunks in userspace. Newer TA-backed firmware (`xkm_open_ota_package` / `xkm_decrypt_ota_chunk`) performs unwrap + chunk decryption inside OP-TEE.
+3. **`Full7` Migration, `ab_sync`, SELinux & Hardware Anti-Rollback eFuse:**
+   - `md_upgrade.new`'s `x5_ota_tool/authenticated_launcher.rs` and `migration.rs` orchestrate a `Full7` migration (`LZ110-FULL7-PROD-STOCK-V0`) that verifies `[extensions.x5_bsp].signature_hex` against `/usr/hobot/share/ota/public_key.pem` (pinned SHA-256 `b7ff2a2758bf1a3d6756ad2175cdc5d0d36fb0e65beb86317f80199497470e4a`), migrates `/md` to `lz100_mondo_avb_v1` + SELinux (`/run/lz100-selinux-ready`), supports `ab_sync` (overwriting **both** A/B slots), and runs post-reboot `ota_tool --full7-confirm` with `sec_antirollback_update` / `full7-efuse-*.json` (`drobot_efuse_sec_anti_write`).
+   - `md_upgrade.new` also adds `require_scheme_a_signature` (`false` in `bootstrap`, configurable to `true` in `V26.12.22.61`'s encrypted `mondo.img`), which blocks unsigned `ota_process` patches (including `BeniBust`).
+
+> [!CAUTION]
+> **Do NOT install `V26.12.22.61` (`U3过渡包`) on a robot you want to keep rootable or rollback-capable.** Because `0300` is SK3-encrypted, `ab_sync` overwrites the fallback A/B slot, and `Full7` boot confirmation (`--full7-confirm` / `sec_antirollback_update`) can increment hardware anti-rollback eFuses, installing it blind risks **irreversibly blocking downgrades to `V26.09`/`V26.10`/`V26.11` and breaking `BeniBust`**.
+
 > [!WARNING]
-> **Do NOT blindly install future official Mondo OTA updates** once you unbox Beni. A future update could implement RSA signature verification in `md_upgrade` or bump `anti_rollback_level` in `miniboot`/`uboot`/`vbmeta`. Always download and audit new releases with `tools/fetch_ota.py` before installing them.
+> **Do NOT blindly install future official Mondo OTA updates** once you unbox Beni. Always archive and audit new releases with `tools/fetch_ota.py` before installing them.
 
 ---
 
