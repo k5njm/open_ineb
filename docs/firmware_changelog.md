@@ -35,7 +35,29 @@ This changelog is compiled from direct offline inspection of archived retail `lz
 
 ---
 
-## 3. Detailed Release Notes (Technical)
+## 3. Onboard AI, Vision, Audio & RL Model Evolution (`V26.09` → `V26.11`)
+
+Direct SHA-256 diffing of all neural network models (`.onnx`, `.mnn`, Horizon BPU `.bin`/`.hbm`, Kaldi/Vosk ASR) across `mondo.img` in `V26.09.23.03`, `V26.10.28.04`, and `V26.11.19.01`:
+
+| Domain | Path(s) in `/md` | `V26.09.23.03` → `V26.10.28.04` | `V26.10.28.04` → `V26.11.19.01` |
+| :--- | :--- | :--- | :--- |
+| **Following / Tracking RL** | `/etc/onnx/p0/tracking/` → `/etc/onnx/p0/history_tracking/` | Updated `policy_tk_v2.onnx` (`8b27b623` → `312364da`) & `fusion_vae_encoder.onnx`; added `history_follow_jump.onnx`; dropped legacy `autojump_*tracking.onnx` & `history_tracking_frozen_policy.onnx` | **Major MoE overhaul:** Refactored into `/etc/onnx/p0/history_tracking/` with a dedicated MoE router (`follow_history_moe_gate_{encoder.mnn,policy.onnx}`), jump-while-following (`follow_history_jump_*`), obstacle-aware following (`follow_history_obstacle_*`), plus `follow_history_policy.onnx` & `follow_history_pose_policy.onnx`. Kept `tracking/policy_tk_v3*` + `policy_tk_v5` + `vae_encoder_v5` |
+| **PointNav & Depth Nav RL** | `/etc/onnx/p0/pointnav/`, `/etc/onnx/p0/nav_diff/` | **Added `LZ PointNav`** (`depth_encoder.onnx` + `policy.onnx`, `job_id=51732`, `iter=7500`); **retrained `nav_diff`** (`depth_encoder.mnn` + `policy.mnn`) | Unchanged |
+| **FPV Skill Gate Router** | `/etc/onnx/p0/skill_gate/` | **Added `fpv-skill-gate-router-v1`** (`gate_encoder.mnn` + `gate_policy.mnn`, `job_57263_model_9998`) routing dynamically between `nav (0)` and `autojump (1)` | Unchanged |
+| **MoE Recover Gate Tuning** | `/etc/onnx/p0/moe/policy_property.json` | Added `moe_state_threshold` (pitch/roll error + signed leg support-force gate) and switched hysteresis to require consecutive threshold crossings instead of latched requests | Unchanged |
+| **Stereo Depth & Camera Fault BPU** | `/etc/stereo_resunet_480x640.bin`, `/etc/models/stereo_cam_fault/` | **Retrained `stereo_resunet_480x640.bin`** (`95969b51` → `34b1ad99`); **added camera fault classifier** (`mobilenetv4_conv_small_camera_fault_v2_640x480.bin`) | **Upgraded camera fault model** to pure-BPU mixed INT8/INT16 v12 (`mobilenetv4_v12_best38_x5_pure_bpu_mixed_int8_int16.bin`) |
+| **Person Pose Estimation** | `/ai_models/md-pose-estimate/` | Replaced `/etc/yolopose_epoch100_nv12_int16clsfix_calibfix0624.bin` with **new 11.3 MB `lz_pose_estimator.person.bin/model.bin`** (MLflow-packaged) | Unchanged |
+| **Offline Voice Commands (ASR)** | `/ai_models/md-audio/` | **Added offline Vosk/Kaldi grammar ASR** for both English (`vosk_en_us_015_grammar`, ~50 MB) and Mandarin (`vosk_cn_022_grammar`, ~42 MB) | Unchanged |
+| **Wake-Word & Audio Frontend** | `/etc/models/` | Pruned experimental `benibeni_*`, `benifocus_thr045_c1.*`, `nsnet2*.onnx`, and `silero_vad.onnx`; standardized on `BeniFocus275.{mnn,onnx}` + `v333`/`v873` router/suppressor | Unchanged (updated `ARM_DEPLOY_SHA256SUMS` for BPU fault model) |
+| **Music Beat & Dance** | `/etc/music_dance_models/` | **Added** `music_beat_small.bin`, `music_beat_small_dsp.bin`, and `yamnet_music_demo.onnx` | Unchanged |
+| **Prototype Cleanup** | `/etc/onnx/prot3/`, `rnn_loco_nav_diff/` | Removed legacy `/etc/onnx/prot3/*` prototype policies & `rnn_loco_nav_diff/` | Removed redundant `.onnx` copies in `jump_left` / `jump_right_big_wheel` (kept `.mnn`) |
+| **Core Locomotion, Gestures, SLAM & Highlights** | `rnn_3in1`, `rnn_flat`, `rnn_jump_stair`, `rnn_recover`, `rnn_standing`, `edge_protection`, `jump_*`, `YOLOv10n/11n` hands, `SuperPoint+LightGlue`, `/etc/highlight/models/*` | **Byte-for-byte identical** across `V26.09.23.03`, `V26.10.28.04`, and `V26.11.19.01` | **Byte-for-byte identical** |
+
+> **What about `V26.12.22.61` (`U3`)?** Its release notes advertise **Front Tracking** and **improved Tail Tracking**, which almost certainly add or retrain models in `/etc/onnx/p0/history_tracking/` and/or `/ai_models/`. We will diff the exact `V26.12.22.61` model set once we decrypt `0300` offline on a rooted `V26.11.19.01` robot.
+
+---
+
+## 4. Detailed Release Notes (Technical)
 
 ### `V26.09.23.03` (`U1`, build `20260923-2109`)
 - **Initial factory retail baseline** (`LZ110_v26.09.21.12_26092320_RC_X5_lz100_secure_auth_signed`).
