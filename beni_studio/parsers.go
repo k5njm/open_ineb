@@ -1,0 +1,627 @@
+package main
+
+import (
+	"encoding/binary"
+	"fmt"
+	"math"
+)
+
+var bodyStates = map[uint8]string{
+	0: "Released",
+	1: "Standing",
+	2: "Balancing",
+	3: "Walking",
+	4: "Crouched",
+	5: "Recovering",
+	6: "Fault",
+}
+
+var targetStates = map[uint8]string{
+	0: "Detected",
+	1: "Locked",
+	2: "Lost",
+	3: "Occluded",
+}
+
+var gestureLabels = map[uint32]string{
+	0:    "None",
+	101:  "Palm / Wave",
+	102:  "Thumbs Up",
+	103:  "OK",
+	104:  "Thumb Left",
+	105:  "Thumb Right",
+	107:  "Victory",
+	110:  "Fist",
+	117:  "Grab",
+	1090: "Open Palm",
+	1091: "Stop Palm",
+}
+
+type PmuData struct {
+	BatteryV   float64 `json:"battery_v"`
+	BatteryMA  int     `json:"battery_ma"`
+	BatteryPct int     `json:"battery_pct"`
+	PackTempC  float64 `json:"pack_temp_c"`
+}
+
+type CameraStatus struct {
+	CamEIS   int `json:"cam_eis"`
+	CamLux   int `json:"cam_lux"`
+	VtWidth  int `json:"vt_width"`
+	VtHeight int `json:"vt_height"`
+	VtFPS    int `json:"vt_fps"`
+	VtKbps   int `json:"vt_kbps"`
+}
+
+type ImuObs struct {
+	TsNS     uint64     `json:"ts_ns"`
+	Valid    bool       `json:"valid"`
+	Gyro     [3]float64 `json:"gyro"`
+	Accel    [3]float64 `json:"accel"`
+	Grav     [3]float64 `json:"grav"`
+	RollDeg  float64    `json:"roll_deg"`
+	PitchDeg float64    `json:"pitch_deg"`
+	YawDeg   float64    `json:"yaw_deg"`
+}
+
+type ControlStatus struct {
+	TimestampNS   uint64  `json:"timestamp_ns"`
+	StateID       uint8   `json:"state_id"`
+	State         string  `json:"state"`
+	FaultCode     uint8   `json:"fault_code"`
+	ActiveProfile uint8   `json:"active_profile"`
+	ActivePolicy  uint8   `json:"active_policy"`
+	JumpFlag      uint8   `json:"jump_flag"`
+	VelX          float64 `json:"vel_x"`
+	VelY          float64 `json:"vel_y"`
+	YawRateDPS    float64 `json:"yaw_rate_dps"`
+	RollDeg       float64 `json:"roll_deg"`
+	PitchDeg      float64 `json:"pitch_deg"`
+	YawDeg        float64 `json:"yaw_deg"`
+	HeightM       float64 `json:"height_m"`
+	OdometryM     float64 `json:"odometry_m"`
+	BodyIMU       ImuObs  `json:"body_imu"`
+	GimbalIMU     ImuObs  `json:"gimbal_imu"`
+}
+
+type CameraIMU struct {
+	TimestampNS uint64     `json:"timestamp_ns"`
+	Accel       [3]float64 `json:"accel"`
+	Gyro        [3]float64 `json:"gyro"`
+	QXYZW       [4]float64 `json:"q_xyzw"`
+	RollDeg     float64    `json:"roll_deg"`
+	PitchDeg    float64    `json:"pitch_deg"`
+	YawDeg      float64    `json:"yaw_deg"`
+}
+
+type RobotPose struct {
+	TimestampNS uint64     `json:"timestamp_ns"`
+	State       uint32     `json:"state"`
+	PosXYZ      [3]float64 `json:"pos_xyz"`
+	VelXYZ      [3]float64 `json:"vel_xyz"`
+	RollDeg     float64    `json:"roll_deg"`
+	PitchDeg    float64    `json:"pitch_deg"`
+	YawDeg      float64    `json:"yaw_deg"`
+}
+
+type TrackingTarget struct {
+	ID      uint32  `json:"id"`
+	CX      float64 `json:"cx"`
+	CY      float64 `json:"cy"`
+	W       float64 `json:"w"`
+	H       float64 `json:"h"`
+	State   string  `json:"state"`
+	StateID uint8   `json:"state_id"`
+	Flags   uint8   `json:"flags"`
+}
+
+type TrackingTargets struct {
+	Count   int              `json:"count"`
+	Targets []TrackingTarget `json:"targets"`
+}
+
+type PersonKeypoints struct {
+	TimestampNS uint64       `json:"timestamp_ns"`
+	State       uint8        `json:"state"`
+	TrackingID  uint8        `json:"tracking_id"`
+	TargetType  uint8        `json:"target_type"`
+	BBoxXYWH    [4]float64   `json:"bbox_xywh"`
+	Keypoints   [][3]float64 `json:"keypoints"`
+	ImageW      uint16       `json:"image_w"`
+	ImageH      uint16       `json:"image_h"`
+}
+
+type TargetGesture struct {
+	TimestampNS       uint64       `json:"timestamp_ns"`
+	State             uint8        `json:"state"`
+	TrackingID        uint8        `json:"tracking_id"`
+	MotionValid       bool         `json:"motion_valid"`
+	EventValid        bool         `json:"event_valid"`
+	MotionID          uint32       `json:"motion_id"`
+	RawMotionID       uint32       `json:"raw_motion_id"`
+	StableMotionID    uint32       `json:"stable_motion_id"`
+	Label             string       `json:"label"`
+	Confidence        float64      `json:"confidence"`
+	TargetBBoxXYWH    [4]float64   `json:"target_bbox_xywh"`
+	LeftHandDetected  bool         `json:"left_hand_detected"`
+	RightHandDetected bool         `json:"right_hand_detected"`
+	LeftRoiXYWH       []float64    `json:"left_roi_xywh,omitempty"`
+	RightRoiXYWH      []float64    `json:"right_roi_xywh,omitempty"`
+	LeftHand21        [][3]float64 `json:"left_hand21,omitempty"`
+	RightHand21       [][3]float64 `json:"right_hand21,omitempty"`
+}
+
+type DepthFrame struct {
+	Width   int      `json:"width"`
+	Height  int      `json:"height"`
+	ScaleM  float64  `json:"scale_m"`
+	MinM    float64  `json:"min_m"`
+	CenterM float64  `json:"center_m"`
+	MedianM float64  `json:"median_m"`
+	MaxM    float64  `json:"max_m"`
+	Raw     []uint16 `json:"-"`
+}
+
+type FrontH265Meta struct {
+	Seq    uint64
+	PtsNS  uint64
+	Width  int
+	Height int
+	NAL    []byte
+}
+
+type StereoImageMeta struct {
+	Size     int
+	PhysAddr uint64
+	Width    int
+	Height   int
+	Seq      uint64
+	PtsNS    uint64
+}
+
+func radToDeg(r float64) float64 {
+	return roundN(r*180.0/math.Pi, 2)
+}
+
+func quatToEulerDeg(qx, qy, qz, qw float64) (roll, pitch, yaw float64) {
+	sinr := 2.0 * (qw*qx + qy*qz)
+	cosr := 1.0 - 2.0*(qx*qx+qy*qy)
+	r := math.Atan2(sinr, cosr)
+
+	sinp := 2.0 * (qw*qy - qz*qx)
+	if sinp > 1 {
+		sinp = 1
+	} else if sinp < -1 {
+		sinp = -1
+	}
+	p := math.Asin(sinp)
+
+	siny := 2.0 * (qw*qz + qx*qy)
+	cosy := 1.0 - 2.0*(qy*qy+qz*qz)
+	y := math.Atan2(siny, cosy)
+	return radToDeg(r), radToDeg(p), radToDeg(y)
+}
+
+func ParseFrontH265(p []byte) (*FrontH265Meta, bool) {
+	if len(p) < 0x44 {
+		return nil, false
+	}
+	nlen := int(binary.LittleEndian.Uint32(p[0x30:0x34]))
+	if nlen <= 0 || 0x40+nlen > len(p) {
+		return nil, false
+	}
+	return &FrontH265Meta{
+		Seq:    binary.LittleEndian.Uint64(p[0x08:0x10]),
+		PtsNS:  binary.LittleEndian.Uint64(p[0x10:0x18]),
+		Width:  int(binary.LittleEndian.Uint16(p[0x34:0x36])),
+		Height: int(binary.LittleEndian.Uint16(p[0x36:0x38])),
+		NAL:    p[0x40 : 0x40+nlen],
+	}, true
+}
+
+func ParseStereoImageMeta(p []byte) (*StereoImageMeta, bool) {
+	if len(p) < 0x90 {
+		return nil, false
+	}
+	sz := int(binary.LittleEndian.Uint32(p[0x38:0x3c]))
+	phys := binary.LittleEndian.Uint64(p[0x58:0x60])
+	w := int(binary.LittleEndian.Uint16(p[0x78:0x7a]))
+	h := int(binary.LittleEndian.Uint16(p[0x7a:0x7c]))
+	if sz <= 0 || phys == 0 || w <= 0 || h <= 0 || sz > 640*480*2 {
+		return nil, false
+	}
+	return &StereoImageMeta{
+		Size:     sz,
+		PhysAddr: phys,
+		Width:    w,
+		Height:   h,
+		Seq:      binary.LittleEndian.Uint64(p[0x80:0x88]),
+		PtsNS:    binary.LittleEndian.Uint64(p[0x88:0x90]),
+	}, true
+}
+
+func ParsePmuData(p []byte) (*PmuData, bool) {
+	if len(p) < 0x34 {
+		return nil, false
+	}
+	mv := binary.LittleEndian.Uint16(p[0x2c:0x2e])
+	ma := int16(binary.LittleEndian.Uint16(p[0x2e:0x30]))
+	pct := p[0x30]
+	deciC := binary.LittleEndian.Uint16(p[0x32:0x34])
+	return &PmuData{
+		BatteryV:   roundN(float64(mv)/1000.0, 2),
+		BatteryMA:  int(ma),
+		BatteryPct: int(pct),
+		PackTempC:  roundN(float64(deciC)/10.0, 1),
+	}, true
+}
+
+func ParseCameraStatus(p []byte) (*CameraStatus, bool) {
+	if len(p) < 0x58 {
+		return nil, false
+	}
+	return &CameraStatus{
+		VtWidth:  int(binary.LittleEndian.Uint16(p[0x3e:0x40])),
+		VtHeight: int(binary.LittleEndian.Uint16(p[0x40:0x42])),
+		VtFPS:    int(binary.LittleEndian.Uint16(p[0x42:0x44])),
+		VtKbps:   int(binary.LittleEndian.Uint16(p[0x44:0x46])),
+		CamEIS:   int(p[0x46]),
+		CamLux:   int(binary.LittleEndian.Uint32(p[0x54:0x58])),
+	}, true
+}
+
+func parseImuObs(p []byte, off int) ImuObs {
+	ts := binary.LittleEndian.Uint64(p[off : off+8])
+	o := off + 8
+	obs := ImuObs{
+		TsNS: ts,
+		Gyro: [3]float64{
+			roundN(float64(rdF32(p, o)), 4),
+			roundN(float64(rdF32(p, o+4)), 4),
+			roundN(float64(rdF32(p, o+8)), 4),
+		},
+		Accel: [3]float64{
+			roundN(float64(rdF32(p, o+12)), 3),
+			roundN(float64(rdF32(p, o+16)), 3),
+			roundN(float64(rdF32(p, o+20)), 3),
+		},
+		Grav: [3]float64{
+			roundN(float64(rdF32(p, o+24)), 4),
+			roundN(float64(rdF32(p, o+28)), 4),
+			roundN(float64(rdF32(p, o+32)), 4),
+		},
+		RollDeg:  radToDeg(float64(rdF32(p, o+36))),
+		PitchDeg: radToDeg(float64(rdF32(p, o+40))),
+		YawDeg:   radToDeg(float64(rdF32(p, o+44))),
+		Valid:    binary.LittleEndian.Uint32(p[o+48:o+52]) != 0,
+	}
+	return obs
+}
+
+func ParseControlStatus(p []byte) (*ControlStatus, bool) {
+	if len(p) < 0xe8 {
+		return nil, false
+	}
+	st := p[0x38]
+	stName, ok := bodyStates[st]
+	if !ok {
+		stName = fmt.Sprintf("State(%d)", st)
+	}
+	return &ControlStatus{
+		TimestampNS:   binary.LittleEndian.Uint64(p[0x30:0x38]),
+		StateID:       st,
+		State:         stName,
+		FaultCode:     p[0x39],
+		ActiveProfile: p[0x3a],
+		JumpFlag:      p[0x3c],
+		ActivePolicy:  p[0x3d],
+		VelX:          roundN(float64(rdF32(p, 0x40)), 3),
+		VelY:          roundN(float64(rdF32(p, 0x44)), 3),
+		YawRateDPS:    radToDeg(float64(rdF32(p, 0x48))),
+		PitchDeg:      radToDeg(float64(rdF32(p, 0x4c))),
+		RollDeg:       radToDeg(float64(rdF32(p, 0x50))),
+		YawDeg:        radToDeg(float64(rdF32(p, 0x54))),
+		HeightM:       roundN(float64(rdF32(p, 0x58)), 3),
+		OdometryM:     roundN(float64(rdF32(p, 0x5c)), 2),
+		BodyIMU:       parseImuObs(p, 0x68),
+		GimbalIMU:     parseImuObs(p, 0xa8),
+	}, true
+}
+
+func ParseCameraIMU(p []byte) (*CameraIMU, bool) {
+	if len(p) < 0x6c {
+		return nil, false
+	}
+	qx, qy, qz, qw := float64(rdF32(p, 0x5c)), float64(rdF32(p, 0x60)), float64(rdF32(p, 0x64)), float64(rdF32(p, 0x68))
+	r, pi, y := quatToEulerDeg(qx, qy, qz, qw)
+	return &CameraIMU{
+		TimestampNS: binary.LittleEndian.Uint64(p[0x30:0x38]),
+		Accel:       [3]float64{roundN(float64(rdF32(p, 0x44)), 3), roundN(float64(rdF32(p, 0x48)), 3), roundN(float64(rdF32(p, 0x4c)), 3)},
+		Gyro:        [3]float64{roundN(float64(rdF32(p, 0x50)), 4), roundN(float64(rdF32(p, 0x54)), 4), roundN(float64(rdF32(p, 0x58)), 4)},
+		QXYZW:       [4]float64{roundN(qx, 4), roundN(qy, 4), roundN(qz, 4), roundN(qw, 4)},
+		RollDeg:     r,
+		PitchDeg:    pi,
+		YawDeg:      y,
+	}, true
+}
+
+func ParseRobotPose(p []byte) (*RobotPose, bool) {
+	if len(p) < 0x98 {
+		return nil, false
+	}
+	qx, qy, qz, qw := rdF64(p, 0x30), rdF64(p, 0x38), rdF64(p, 0x40), rdF64(p, 0x48)
+	r, pi, y := quatToEulerDeg(qx, qy, qz, qw)
+	return &RobotPose{
+		TimestampNS: binary.LittleEndian.Uint64(p[0x90:0x98]),
+		State:       binary.LittleEndian.Uint32(p[0x80:0x84]),
+		PosXYZ:      [3]float64{roundN(rdF64(p, 0x50), 3), roundN(rdF64(p, 0x58), 3), roundN(rdF64(p, 0x60), 3)},
+		VelXYZ:      [3]float64{roundN(float64(rdF32(p, 0x68)), 3), roundN(float64(rdF32(p, 0x6c)), 3), roundN(float64(rdF32(p, 0x70)), 3)},
+		RollDeg:     r,
+		PitchDeg:    pi,
+		YawDeg:      y,
+	}, true
+}
+
+func ParseTrackingTargets(p []byte) (*TrackingTargets, bool) {
+	if len(p) < 0x30 {
+		return nil, false
+	}
+	cnt := int(binary.LittleEndian.Uint32(p[0x2c:0x30]))
+	if cnt > 5 {
+		cnt = 5
+	}
+	out := make([]TrackingTarget, 0, cnt)
+	for i := 0; i < cnt; i++ {
+		off := 0x30 + i*24
+		if off+24 > len(p) {
+			break
+		}
+		cx, cy, w, h := float64(rdF32(p, off+4)), float64(rdF32(p, off+8)), float64(rdF32(p, off+12)), float64(rdF32(p, off+16))
+		if math.IsNaN(cx) || math.IsNaN(cy) || math.IsNaN(w) || math.IsNaN(h) {
+			continue
+		}
+		st := p[off+20]
+		stName := targetStates[st]
+		if stName == "" {
+			stName = fmt.Sprintf("%d", st)
+		}
+		out = append(out, TrackingTarget{
+			ID:      binary.LittleEndian.Uint32(p[off : off+4]),
+			CX:      roundN(cx, 4),
+			CY:      roundN(cy, 4),
+			W:       roundN(w, 4),
+			H:       roundN(h, 4),
+			State:   stName,
+			StateID: st,
+			Flags:   p[off+21],
+		})
+	}
+	return &TrackingTargets{Count: len(out), Targets: out}, true
+}
+
+func ParsePersonKeypoints(p []byte) (*PersonKeypoints, bool) {
+	if len(p) < 304 {
+		return nil, false
+	}
+	kpCnt := int(p[0x3b])
+	if kpCnt > 17 {
+		kpCnt = 17
+	}
+	imgW := binary.LittleEndian.Uint16(p[0x118:0x11a])
+	imgH := binary.LittleEndian.Uint16(p[0x11a:0x11c])
+	bbox := [4]float64{float64(rdF32(p, 0x3c)), float64(rdF32(p, 0x40)), float64(rdF32(p, 0x44)), float64(rdF32(p, 0x48))}
+	if imgW > 0 && imgH > 0 && (bbox[0] > 1.5 || bbox[1] > 1.5 || bbox[2] > 1.5 || bbox[3] > 1.5) {
+		bbox[0] /= float64(imgW)
+		bbox[1] /= float64(imgH)
+		bbox[2] /= float64(imgW)
+		bbox[3] /= float64(imgH)
+	}
+	for i := range bbox {
+		bbox[i] = roundN(bbox[i], 4)
+	}
+	kps := make([][3]float64, 0, kpCnt)
+	for i := 0; i < kpCnt; i++ {
+		off := 0x4c + i*12
+		x, y, c := float64(rdF32(p, off)), float64(rdF32(p, off+4)), float64(rdF32(p, off+8))
+		if imgW > 0 && imgH > 0 && (x > 1.5 || y > 1.5) {
+			x /= float64(imgW)
+			y /= float64(imgH)
+		}
+		kps = append(kps, [3]float64{roundN(x, 4), roundN(y, 4), roundN(c, 3)})
+	}
+	return &PersonKeypoints{
+		TimestampNS: binary.LittleEndian.Uint64(p[0x30:0x38]),
+		State:       p[0x38],
+		TrackingID:  p[0x39],
+		TargetType:  p[0x3a],
+		BBoxXYWH:    bbox,
+		Keypoints:   kps,
+		ImageW:      imgW,
+		ImageH:      imgH,
+	}, true
+}
+
+func ParseTargetGesture(p []byte) (*TargetGesture, bool) {
+	if len(p) < 656 {
+		return nil, false
+	}
+	motID := binary.LittleEndian.Uint32(p[0x3c:0x40])
+	conf := float64(rdF32(p, 0x40))
+	lhDet, rhDet, lh21Det, rh21Det := p[0x58] != 0, p[0x59] != 0, p[0x5a] != 0, p[0x5b] != 0
+	rawID := binary.LittleEndian.Uint32(p[0x278:0x27c])
+	stableID := binary.LittleEndian.Uint32(p[0x27c:0x280])
+	effID := motID
+	if stableID != 0 {
+		effID = stableID
+	}
+	lbl := gestureLabels[effID]
+	if lbl == "" {
+		lbl = fmt.Sprintf("Gesture(%d)", effID)
+	}
+	g := &TargetGesture{
+		TimestampNS:       binary.LittleEndian.Uint64(p[0x30:0x38]),
+		State:             p[0x38],
+		TrackingID:        p[0x39],
+		MotionValid:       p[0x3b] != 0,
+		EventValid:        p[0x277] != 0,
+		MotionID:          motID,
+		RawMotionID:       rawID,
+		StableMotionID:    stableID,
+		Label:             lbl,
+		Confidence:        roundN(conf, 3),
+		TargetBBoxXYWH:    [4]float64{roundN(float64(rdF32(p, 0x44)), 4), roundN(float64(rdF32(p, 0x48)), 4), roundN(float64(rdF32(p, 0x4c)), 4), roundN(float64(rdF32(p, 0x50)), 4)},
+		LeftHandDetected:  lhDet,
+		RightHandDetected: rhDet,
+	}
+	if lhDet {
+		g.LeftRoiXYWH = []float64{roundN(float64(rdF32(p, 0x5c)), 4), roundN(float64(rdF32(p, 0x60)), 4), roundN(float64(rdF32(p, 0x64)), 4), roundN(float64(rdF32(p, 0x68)), 4)}
+	}
+	if rhDet {
+		g.RightRoiXYWH = []float64{roundN(float64(rdF32(p, 0x6c)), 4), roundN(float64(rdF32(p, 0x70)), 4), roundN(float64(rdF32(p, 0x74)), 4), roundN(float64(rdF32(p, 0x78)), 4)}
+	}
+	unpack21 := func(off int) [][3]float64 {
+		pts := make([][3]float64, 21)
+		for i := 0; i < 21; i++ {
+			o := off + i*12
+			pts[i] = [3]float64{roundN(float64(rdF32(p, o)), 4), roundN(float64(rdF32(p, o+4)), 4), roundN(float64(rdF32(p, o+8)), 3)}
+		}
+		return pts
+	}
+	if lh21Det {
+		g.LeftHand21 = unpack21(0x7c)
+	}
+	if rh21Det {
+		g.RightHand21 = unpack21(0x178)
+	}
+	return g, true
+}
+
+func ParseDepthFrame(p []byte) (*DepthFrame, bool) {
+	if len(p) < 0x74+80*60*2 {
+		return nil, false
+	}
+	scaleM := float64(rdF32(p, 0x5c))
+	if scaleM < 0.5 || scaleM > 100.0 || math.IsNaN(scaleM) {
+		scaleM = 16.0
+	}
+	w := int(binary.LittleEndian.Uint16(p[0x60:0x62]))
+	h := int(binary.LittleEndian.Uint16(p[0x62:0x64]))
+	if w != 80 || h != 60 {
+		// /data/log/vae_data in older V26.09 logs may have slightly different header; scan fallback
+		return nil, false
+	}
+	raw := make([]uint16, w*h)
+	dMin := 1e9
+	dMax := 0.0
+	var centerSum float64
+	var centerN int
+	var sum float64
+	var validN int
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			idx := y*w + x
+			v := binary.LittleEndian.Uint16(p[0x74+idx*2 : 0x74+idx*2+2])
+			raw[idx] = v
+			if v > 0 {
+				dm := (float64(v) / 65535.0) * scaleM
+				if dm < dMin {
+					dMin = dm
+				}
+				if dm > dMax {
+					dMax = dm
+				}
+				sum += dm
+				validN++
+				if y >= h/2-3 && y <= h/2+3 && x >= w/2-3 && x <= w/2+3 {
+					centerSum += dm
+					centerN++
+				}
+			}
+		}
+	}
+	if validN == 0 {
+		dMin = 0
+	}
+	med := 0.0
+	if validN > 0 {
+		med = sum / float64(validN)
+	}
+	cen := 0.0
+	if centerN > 0 {
+		cen = centerSum / float64(centerN)
+	}
+	return &DepthFrame{
+		Width:   w,
+		Height:  h,
+		ScaleM:  roundN(scaleM, 1),
+		MinM:    roundN(dMin, 2),
+		CenterM: roundN(cen, 2),
+		MedianM: roundN(med, 2),
+		MaxM:    roundN(dMax, 2),
+		Raw:     raw,
+	}, true
+}
+
+// ExtractEmbeddedJPEG pulls a JPEG frame out of /data/pnl/debug_rect_small_l payloads.
+func ExtractEmbeddedJPEG(p []byte) []byte {
+	for i := 0; i+3 < len(p); i++ {
+		if p[i] == 0xff && p[i+1] == 0xd8 && p[i+2] == 0xff {
+			return p[i:]
+		}
+	}
+	return nil
+}
+
+// BuildCtrlCmdPacket builds a 144-byte /cmd/control/ctrl_cmd C struct payload.
+type CtrlCmdInput struct {
+	VelX        float32 `json:"vel_x"`
+	VelY        float32 `json:"vel_y"`
+	YawRate     float32 `json:"yaw_rate"`
+	GimbalYaw   float32 `json:"gimbal_yaw"`
+	GimbalPitch float32 `json:"gimbal_pitch"`
+	Height      float32 `json:"height"`
+	PitchAngle  float32 `json:"pitch_angle"`
+	RollAngle   float32 `json:"roll_angle"`
+	LocoProfile uint8   `json:"loco_profile"`
+	ActionTrig  uint8   `json:"action_trigger"`
+	TargetState uint8   `json:"target_state"`
+	JumpHeight  float32 `json:"jump_height"`
+	JumpDist    float32 `json:"jump_distance"`
+}
+
+func BuildCtrlCmdPacket(seq uint32, tsNS uint64, c CtrlCmdInput) []byte {
+	buf := make([]byte, 144)
+	// Wire header (44 bytes matching live /cmd/control/ctrl_cmd capture)
+	buf[0], buf[1], buf[2], buf[3] = 0x01, 0x02, 0x01, 0x00
+	binary.LittleEndian.PutUint32(buf[4:8], seq)
+	binary.LittleEndian.PutUint32(buf[12:16], 0x68)
+	binary.LittleEndian.PutUint64(buf[16:24], tsNS)
+	binary.LittleEndian.PutUint64(buf[24:32], tsNS)
+	binary.LittleEndian.PutUint64(buf[32:40], tsNS)
+
+	// Data payload starts at 0x2c
+	buf[0x2c] = 1 // horizontal_mode = velocity
+	buf[0x2d] = 1 // horizontal_frame = body
+	binary.LittleEndian.PutUint32(buf[0x30:0x34], math.Float32bits(c.VelX))
+	binary.LittleEndian.PutUint32(buf[0x34:0x38], math.Float32bits(c.VelY))
+	buf[0x40] = 1 // yaw_mode = rate
+	binary.LittleEndian.PutUint32(buf[0x44:0x48], math.Float32bits(c.YawRate))
+	buf[0x4c] = 1 // gimbal_yaw_mode
+	buf[0x4d] = 1 // gimbal_pitch_mode
+	binary.LittleEndian.PutUint32(buf[0x50:0x54], math.Float32bits(c.GimbalYaw))
+	binary.LittleEndian.PutUint32(buf[0x58:0x5c], math.Float32bits(c.GimbalPitch))
+	h := c.Height
+	if h <= 0 {
+		h = 0.11
+	}
+	binary.LittleEndian.PutUint32(buf[0x5c:0x60], math.Float32bits(h))
+	binary.LittleEndian.PutUint32(buf[0x60:0x64], math.Float32bits(c.PitchAngle))
+	binary.LittleEndian.PutUint32(buf[0x64:0x68], math.Float32bits(c.RollAngle))
+	buf[0x68] = c.LocoProfile
+	buf[0x69] = c.ActionTrig
+	buf[0x6a] = c.TargetState
+	binary.LittleEndian.PutUint32(buf[0x6c:0x70], math.Float32bits(c.JumpHeight))
+	binary.LittleEndian.PutUint32(buf[0x70:0x74], math.Float32bits(c.JumpDist))
+	binary.LittleEndian.PutUint64(buf[0x74:0x7c], tsNS)
+	return buf
+}

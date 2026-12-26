@@ -50,6 +50,7 @@ typedef struct {
     int fd;
     uint8_t *base;
     size_t map_len;
+    uint32_t hdr_size;
     uint32_t cap;
     uint32_t slot_size;
     uint64_t last_seq;
@@ -137,8 +138,14 @@ static int ring_open(shm_ring_t *r, const char *path) {
     r->base = (uint8_t *)p;
     r->cap = rd_u32(r->base + 0x10);
     r->slot_size = rd_u32(r->base + 0x14);
+    uint32_t fmt_ver = rd_u32(r->base + 0x1c);
+    r->hdr_size = RING_HDR_SIZE;
+    if (fmt_ver >= 6u) {
+        uint32_t off = rd_u32(r->base + 0x38);
+        r->hdr_size = (off >= RING_HDR_SIZE && (size_t)off < r->map_len) ? off : 0x2c0u;
+    }
     if (r->cap == 0 || r->slot_size == 0 ||
-        (size_t)RING_HDR_SIZE + (size_t)r->cap * (size_t)r->slot_size > r->map_len) {
+        (size_t)r->hdr_size + (size_t)r->cap * (size_t)r->slot_size > r->map_len) {
         munmap(r->base, r->map_len);
         close(r->fd);
         r->fd = -1;
@@ -163,7 +170,7 @@ static int ring_read_seq(shm_ring_t *r, uint64_t seq_1based, uint8_t *dst, uint3
     if (seq_1based > head_before || head_before - seq_1based >= r->cap) return -1;
 
     uint32_t idx = (uint32_t)((seq_1based - 1u) % r->cap);
-    const uint8_t *slot = r->base + RING_HDR_SIZE + (size_t)idx * (size_t)r->slot_size;
+    const uint8_t *slot = r->base + r->hdr_size + (size_t)idx * (size_t)r->slot_size;
     uint32_t msg_len = rd_u32(slot);
     if (msg_len == 0 || msg_len > r->slot_size - 4u || msg_len > dst_cap) return -1;
     memcpy(dst, slot + 4u, msg_len);

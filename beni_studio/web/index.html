@@ -1,0 +1,1072 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1" />
+<title>Beni Studio — Live HUD · Remote Control · Blackbox Replay · Media</title>
+<style>
+  :root {
+    --bg: #0b0e14;
+    --card: #131822;
+    --card2: #0f141d;
+    --border: #232b3b;
+    --text: #e6edf3;
+    --muted: #8b949e;
+    --accent: #38bdf8;
+    --good: #34d399;
+    --warn: #fbbf24;
+    --danger: #f87171;
+    --pink: #f472b6;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+  }
+  header {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 10px; padding: 10px 16px; background: var(--card); border-bottom: 1px solid var(--border);
+  }
+  .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 15px; }
+  .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--warn); box-shadow: 0 0 8px var(--warn); }
+  .dot.ok { background: var(--good); box-shadow: 0 0 8px var(--good); }
+  .pills { display: flex; flex-wrap: wrap; gap: 6px; font-family: ui-monospace, Menlo, monospace; font-size: 11.5px; }
+  .pill { background: var(--card2); border: 1px solid var(--border); padding: 4px 9px; border-radius: 999px; color: var(--muted); }
+  .pill b { color: var(--text); }
+
+  nav.tabs {
+    display: flex; flex-wrap: wrap; gap: 6px; padding: 8px 16px;
+    background: #0e131b; border-bottom: 1px solid var(--border); align-items: center;
+  }
+  nav.tabs button {
+    background: var(--card2); color: var(--muted); border: 1px solid var(--border);
+    padding: 7px 14px; border-radius: 7px; font-weight: 600; font-size: 13px; cursor: pointer;
+  }
+  nav.tabs button.active { background: #1a2638; color: var(--accent); border-color: var(--accent); }
+  nav.tabs .spacer { flex: 1; }
+  .telem-strip {
+    font-family: ui-monospace, Menlo, monospace; font-size: 11px; color: var(--muted);
+    display: flex; flex-wrap: wrap; gap: 10px;
+  }
+  .telem-strip b { color: var(--accent); }
+
+  .tab-panel { display: none; padding: 12px 14px; max-width: 1720px; margin: 0 auto; }
+  .tab-panel.active { display: block; }
+
+  .grid2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+  .grid3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+  @media (max-width: 980px) { .grid2, .grid3 { grid-template-columns: 1fr; } }
+
+  .card {
+    background: var(--card); border: 1px solid var(--border);
+    border-radius: 10px; overflow: hidden; display: flex; flex-direction: column;
+  }
+  .card-head {
+    display: flex; justify-content: space-between; align-items: center; gap: 8px;
+    padding: 8px 12px; border-bottom: 1px solid var(--border); font-size: 13px;
+  }
+  .card-head .name { font-weight: 600; }
+  .card-head .sub { color: var(--muted); font-family: ui-monospace, Menlo, monospace; font-size: 11px; }
+  .stage {
+    position: relative; background: #05070b; aspect-ratio: 4 / 3;
+    display: flex; align-items: center; justify-content: center; overflow: hidden;
+  }
+  .stage img { width: 100%; height: 100%; object-fit: contain; display: block; }
+  .stage canvas { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+  .meta-bar {
+    display: flex; flex-wrap: wrap; gap: 8px; padding: 7px 12px;
+    border-top: 1px solid var(--border); font-family: ui-monospace, Menlo, monospace;
+    font-size: 11px; color: var(--muted); justify-content: space-between; align-items: center;
+  }
+  .meta-bar b { color: var(--accent); }
+
+  .btn, a.btn {
+    display: inline-flex; align-items: center; gap: 5px;
+    color: var(--text); text-decoration: none; border: 1px solid var(--border);
+    background: #1b2230; padding: 5px 10px; border-radius: 6px; font-size: 12px;
+    cursor: pointer; font-weight: 500;
+  }
+  .btn:hover, a.btn:hover { border-color: var(--accent); color: var(--accent); }
+  .btn.good { background: #103326; border-color: var(--good); color: var(--good); }
+  .btn.danger { background: #3b151a; border-color: var(--danger); color: #fecaca; font-weight: 700; }
+  .btn.warn { background: #332710; border-color: var(--warn); color: var(--warn); }
+
+  .toolbar {
+    display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-bottom: 10px;
+    padding: 8px 12px; background: var(--card); border: 1px solid var(--border); border-radius: 8px;
+    font-size: 12px;
+  }
+  .toolbar label { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; }
+
+  /* Remote Control */
+  .rc-layout { display: grid; grid-template-columns: 1.4fr 1fr; gap: 12px; }
+  @media (max-width: 1080px) { .rc-layout { grid-template-columns: 1fr; } }
+  .sticks { display: flex; justify-content: space-around; align-items: center; padding: 14px; gap: 14px; flex-wrap: wrap; }
+  .stick-wrap { text-align: center; }
+  .stick-pad {
+    width: 170px; height: 170px; border-radius: 50%; background: var(--card2);
+    border: 2px solid var(--border); position: relative; touch-action: none; cursor: crosshair;
+  }
+  .stick-knob {
+    width: 44px; height: 44px; border-radius: 50%; background: var(--accent);
+    opacity: 0.85; position: absolute; left: 63px; top: 63px; pointer-events: none;
+    box-shadow: 0 0 12px rgba(56,189,248,0.5);
+  }
+  .rc-controls { padding: 12px; display: flex; flex-direction: column; gap: 10px; }
+  .rc-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  .slider-row { display: grid; grid-template-columns: 100px 1fr 56px; gap: 8px; align-items: center; font-size: 12px; }
+
+  /* Sorties & Replay */
+  .sortie-layout { display: grid; grid-template-columns: 420px 1fr; gap: 12px; }
+  @media (max-width: 1120px) { .sortie-layout { grid-template-columns: 1fr; } }
+  .sortie-list { max-height: 76vh; overflow-y: auto; }
+  .sortie-item {
+    padding: 10px 12px; border-bottom: 1px solid var(--border); cursor: pointer;
+    display: flex; flex-direction: column; gap: 5px;
+  }
+  .sortie-item:hover, .sortie-item.selected { background: #192232; }
+  .sortie-top { display: flex; justify-content: space-between; align-items: center; font-size: 13px; }
+  .sortie-sub { font-family: ui-monospace, Menlo, monospace; font-size: 11px; color: var(--muted); }
+  .badge {
+    font-size: 10px; padding: 2px 6px; border-radius: 4px; font-weight: 700;
+    background: #1f2937; color: var(--muted);
+  }
+  .badge.live { background: #103326; color: var(--good); }
+  .badge.warn { background: #332710; color: var(--warn); }
+  .replay-grid { display: grid; grid-template-columns: 1.2fr 1fr 1fr; gap: 10px; padding: 10px; }
+  @media (max-width: 900px) { .replay-grid { grid-template-columns: 1fr; } }
+  .replay-box { background: #070a0f; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
+  .replay-box .lbl { padding: 5px 8px; font-size: 11px; color: var(--muted); border-bottom: 1px solid var(--border); }
+  .replay-box canvas, .replay-box img { width: 100%; aspect-ratio: 4/3; object-fit: contain; display: block; }
+  .log-box {
+    max-height: 180px; overflow-y: auto; background: #070a0f; border-top: 1px solid var(--border);
+    padding: 8px 10px; font-family: ui-monospace, Menlo, monospace; font-size: 11px; color: #cbd5e1;
+    white-space: pre-wrap;
+  }
+
+  /* Media */
+  .dropzone {
+    border: 2px dashed var(--border); border-radius: 10px; padding: 18px; text-align: center;
+    background: var(--card); margin-bottom: 12px; color: var(--muted); transition: 0.15s;
+  }
+  .dropzone.drag { border-color: var(--accent); background: #132236; color: var(--text); }
+  .media-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 12px; }
+  .media-card { background: var(--card); border: 1px solid var(--border); border-radius: 9px; overflow: hidden; display: flex; flex-direction: column; }
+  .media-thumb {
+    aspect-ratio: 16 / 9; background: #06090f; display: flex; align-items: center; justify-content: center;
+    font-size: 28px; color: var(--muted); overflow: hidden; cursor: pointer;
+  }
+  .media-thumb img { width: 100%; height: 100%; object-fit: cover; }
+  .media-info { padding: 9px 10px; display: flex; flex-direction: column; gap: 6px; font-size: 12px; }
+  .media-name { font-weight: 600; word-break: break-all; }
+  .media-meta { font-family: ui-monospace, Menlo, monospace; font-size: 11px; color: var(--muted); }
+  dialog.modal {
+    background: var(--card); color: var(--text); border: 1px solid var(--border);
+    border-radius: 10px; padding: 12px; max-width: 92vw; width: 920px;
+  }
+  dialog.modal::backdrop { background: rgba(0,0,0,0.75); }
+  dialog.modal video, dialog.modal img { width: 100%; max-height: 70vh; background: #000; border-radius: 6px; }
+</style>
+</head>
+<body>
+
+<header>
+  <div class="brand">
+    <span id="conn-dot" class="dot"></span>
+    <span>Beni Studio</span>
+  </div>
+  <div class="pills">
+    <span class="pill">State <b id="p-state">--</b></span>
+    <span class="pill">Bat <b id="p-bat">--</b></span>
+    <span class="pill">CPU <b id="p-cpu">--</b></span>
+    <span class="pill">DDR <b id="p-ddr">--</b></span>
+    <span class="pill">Sync <b id="p-sync">--</b></span>
+    <span class="pill">/blackbox <b id="p-bb">--</b></span>
+    <span class="pill">/internal <b id="p-int">--</b></span>
+  </div>
+</header>
+
+<nav class="tabs">
+  <button class="active" data-tab="live">Live HUD</button>
+  <button data-tab="rc">Remote Control</button>
+  <button data-tab="blackbox">Blackbox Replay &amp; Sorties</button>
+  <button data-tab="media">Media &amp; Files</button>
+  <span class="spacer"></span>
+  <div class="telem-strip">
+    <span>Body R/P/Y <b id="t-body">--</b></span>
+    <span>Gimbal R/P/Y <b id="t-gim">--</b></span>
+    <span>VIO <b id="t-vio">--</b></span>
+    <span>Targets <b id="t-tgt">0</b></span>
+    <span>Gesture <b id="t-gest">idle</b></span>
+  </div>
+</nav>
+
+<!-- ================= TAB 1: LIVE HUD ================= -->
+<section id="tab-live" class="tab-panel active">
+  <div class="toolbar">
+    <label><input type="checkbox" id="opt-horizon" checked /> IMU Attitude HUD</label>
+    <label><input type="checkbox" id="opt-bbox" checked /> Target BBoxes</label>
+    <label><input type="checkbox" id="opt-pose" checked /> Pose &amp; Gesture</label>
+    <span style="flex:1"></span>
+    <button class="btn" onclick="restartCamera()">Restart Stereo (`md_camera`)</button>
+  </div>
+  <div class="grid2">
+    <div class="card">
+      <div class="card-head">
+        <span class="name">1. Front Gimbal (A350 SC532HS) + HUD</span>
+        <span class="sub" id="h-front">H.265→MJPEG</span>
+      </div>
+      <div class="stage">
+        <img id="live-front" data-stream="/stream/front" alt="Front Gimbal" />
+        <canvas id="hud-live"></canvas>
+      </div>
+      <div class="meta-bar">
+        <span id="m-front">waiting…</span>
+        <a class="btn" href="/snap/front.jpg" target="_blank">Snapshot</a>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <span class="name">4. Stereo Depth Map (X5 BPU)</span>
+        <span class="sub" id="h-depth">80×60 Turbo</span>
+      </div>
+      <div class="stage">
+        <img id="live-depth" data-stream="/stream/depth" alt="Depth Map" />
+      </div>
+      <div class="meta-bar">
+        <span id="m-depth">center=-- · min=-- · med=--</span>
+        <a class="btn" href="/snap/depth.jpg" target="_blank">Snapshot</a>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <span class="name">2. Stereo Left Eye (X5 SC035HGS-L)</span>
+        <span class="sub" id="h-left">640×480 Y8</span>
+      </div>
+      <div class="stage">
+        <img id="live-left" data-stream="/stream/left" alt="Stereo Left" />
+      </div>
+      <div class="meta-bar">
+        <span id="m-left">waiting…</span>
+        <a class="btn" href="/snap/left.jpg" target="_blank">Snapshot</a>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <span class="name">3. Stereo Right Eye (X5 SC035HGS-R)</span>
+        <span class="sub" id="h-right">640×480 Y8</span>
+      </div>
+      <div class="stage">
+        <img id="live-right" data-stream="/stream/right" alt="Stereo Right" />
+      </div>
+      <div class="meta-bar">
+        <span id="m-right">waiting…</span>
+        <a class="btn" href="/snap/right.jpg" target="_blank">Snapshot</a>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ================= TAB 2: REMOTE CONTROL ================= -->
+<section id="tab-rc" class="tab-panel">
+  <div class="rc-layout">
+    <div class="card">
+      <div class="card-head">
+        <span class="name">FPV Drive View + Attitude HUD</span>
+        <span class="sub" id="rc-gp-status">Keyboard: WASD + Q/E + Arrows · Gamepad: none</span>
+      </div>
+      <div class="stage">
+        <img id="rc-front" data-stream="/stream/front" alt="RC Front View" />
+        <canvas id="hud-rc"></canvas>
+      </div>
+      <div class="meta-bar">
+        <span id="rc-cmd-readout">DISARMED · Vx=0.00 Vy=0.00 Yaw=0.00</span>
+        <span style="color:var(--warn)">Deadman watchdog: 350ms</span>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <span class="name">Drive &amp; Posture Controls</span>
+        <div class="rc-row">
+          <button id="btn-arm" class="btn warn" onclick="toggleArm()">ARM RC</button>
+          <button class="btn danger" onclick="triggerEStop()">E-STOP / RELEASE</button>
+        </div>
+      </div>
+      <div class="sticks">
+        <div class="stick-wrap">
+          <div class="stick-pad" id="stick-left"><div class="stick-knob" id="knob-left"></div></div>
+          <div style="font-size:11px;color:var(--muted);margin-top:6px">Drive (Vx / Vy)</div>
+        </div>
+        <div class="stick-wrap">
+          <div class="stick-pad" id="stick-right"><div class="stick-knob" id="knob-right"></div></div>
+          <div style="font-size:11px;color:var(--muted);margin-top:6px">Turn (Yaw) / Gimbal Pitch</div>
+        </div>
+      </div>
+      <div class="rc-controls">
+        <div class="rc-row">
+          <span style="font-size:12px;color:var(--muted)">Posture:</span>
+          <button class="btn" onclick="setTargetState(0)">Release</button>
+          <button class="btn good" onclick="setTargetState(1)">Stand</button>
+          <button class="btn" onclick="setTargetState(4)">Crouch</button>
+          <button class="btn warn" onclick="triggerJump()">Jump</button>
+        </div>
+        <div class="rc-row">
+          <span style="font-size:12px;color:var(--muted)">Profile:</span>
+          <button class="btn" onclick="rcState.loco_profile=0">Chill</button>
+          <button class="btn" onclick="rcState.loco_profile=1">Normal</button>
+          <button class="btn" onclick="rcState.loco_profile=2">Sport</button>
+        </div>
+        <div class="slider-row">
+          <span>Height (m)</span>
+          <input type="range" id="sl-height" min="0.11" max="0.55" step="0.01" value="0.28" oninput="rcState.height=+this.value;document.getElementById('vl-height').textContent=this.value+'m'" />
+          <span id="vl-height">0.28m</span>
+        </div>
+        <div class="slider-row">
+          <span>Gimbal Pitch</span>
+          <input type="range" id="sl-gpitch" min="-0.7" max="0.7" step="0.02" value="0" oninput="rcState.gimbal_pitch=+this.value;document.getElementById('vl-gpitch').textContent=this.value" />
+          <span id="vl-gpitch">0</span>
+        </div>
+        <div class="slider-row">
+          <span>Body Pitch</span>
+          <input type="range" id="sl-bpitch" min="-0.25" max="0.25" step="0.01" value="0" oninput="rcState.pitch_angle=+this.value;document.getElementById('vl-bpitch').textContent=this.value" />
+          <span id="vl-bpitch">0</span>
+        </div>
+        <div class="slider-row">
+          <span>Body Roll</span>
+          <input type="range" id="sl-broll" min="-0.25" max="0.25" step="0.01" value="0" oninput="rcState.roll_angle=+this.value;document.getElementById('vl-broll').textContent=this.value" />
+          <span id="vl-broll">0</span>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ================= TAB 3: BLACKBOX REPLAY & SORTIES ================= -->
+<section id="tab-blackbox" class="tab-panel">
+  <div class="toolbar">
+    <button class="btn" onclick="loadSorties()">Refresh Sorties</button>
+    <button class="btn warn" id="btn-clean-fw" onclick="cleanFirmwareCache()">Clean /blackbox/firmware cache (-- MB)</button>
+    <span style="flex:1"></span>
+    <span id="bb-status" style="font-family:ui-monospace,Menlo,monospace;color:var(--muted)">Select a sortie to inspect or replay</span>
+  </div>
+  <div class="sortie-layout">
+    <div class="card">
+      <div class="card-head">
+        <span class="name">Recorded Sorties (`/blackbox/log`)</span>
+        <span class="sub" id="sortie-count">--</span>
+      </div>
+      <div class="sortie-list" id="sortie-list">Loading…</div>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <span class="name" id="rp-title">Blackbox Replay Player</span>
+        <div class="rc-row">
+          <select id="rp-file-sel" class="btn" onchange="loadReplaySummary(currentSortie, this.value)"></select>
+          <button class="btn good" id="rp-play-btn" onclick="toggleReplayPlay()">Play</button>
+          <a class="btn" id="rp-dl-btn" href="#" style="display:none">Download .tar.gz</a>
+        </div>
+      </div>
+
+      <div style="padding:10px 12px;border-bottom:1px solid var(--border);display:flex;align-items:center;gap:10px">
+        <input type="range" id="rp-scrub" min="0" max="0" value="0" style="flex:1" oninput="seekReplay(+this.value)" />
+        <span id="rp-time" style="font-family:ui-monospace,Menlo,monospace;font-size:12px;min-width:95px;text-align:right">0.0s / 0.0s</span>
+      </div>
+
+      <div class="replay-grid">
+        <div class="replay-box">
+          <div class="lbl">2D VIO World Trajectory (X/Y meters)</div>
+          <canvas id="rp-traj" width="360" height="270"></canvas>
+        </div>
+        <div class="replay-box">
+          <div class="lbl">Rectified Left Eye (`debug_rect_small_l`)</div>
+          <img id="rp-left" alt="Rectified Left Thumbnail" />
+        </div>
+        <div class="replay-box">
+          <div class="lbl">Stereo Depth Map (`vae_data`)</div>
+          <img id="rp-depth" alt="Replay Depth Map" />
+        </div>
+      </div>
+
+      <div class="meta-bar" id="rp-metrics">Select a sortie on the left and click "Replay" to scan its topic logs.</div>
+
+      <div class="card-head" style="border-top:1px solid var(--border)">
+        <span class="name">HMS Events &amp; Topic Breakdown</span>
+        <span class="sub" id="rp-files-links"></span>
+      </div>
+      <div class="log-box" id="rp-log">No sortie loaded.</div>
+    </div>
+  </div>
+</section>
+
+<!-- ================= TAB 4: MEDIA & FILES ================= -->
+<section id="tab-media" class="tab-panel">
+  <div class="dropzone" id="dropzone">
+    <div style="font-size:14px;font-weight:600;color:var(--text);margin-bottom:6px">
+      Drop files here to upload directly to Beni (`/mnt/internal`)
+    </div>
+    <div class="rc-row" style="justify-content:center;margin-top:8px">
+      <select id="up-area" class="btn">
+        <option value="uploads">/mnt/internal/uploads</option>
+        <option value="audio">/mnt/internal/audio (WAV clips)</option>
+        <option value="dcim">/mnt/internal/DCIM/100MONDO</option>
+      </select>
+      <input type="file" id="up-input" multiple style="display:none" onchange="uploadFiles(this.files)" />
+      <button class="btn good" onclick="document.getElementById('up-input').click()">Choose Files</button>
+      <button class="btn" onclick="loadMedia()">Refresh Gallery</button>
+      <span id="up-status" style="font-family:ui-monospace,Menlo,monospace;font-size:11px"></span>
+    </div>
+  </div>
+
+  <div class="card" style="margin-bottom:12px">
+    <div class="card-head">
+      <span class="name">Beni Speaker Soundboard (`/md/etc/voice_packages/EN-US`)</span>
+      <span class="sub">Click any clip to play on Beni</span>
+    </div>
+    <div id="voice-board" style="padding:10px;display:flex;flex-wrap:wrap;gap:6px;max-height:110px;overflow-y:auto"></div>
+  </div>
+
+  <div class="media-grid" id="media-grid">Loading media…</div>
+</section>
+
+<dialog id="media-modal" class="modal">
+  <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
+    <b id="modal-title">Preview</b>
+    <div class="rc-row">
+      <a class="btn" id="modal-dl" href="#" download>Download Full</a>
+      <button class="btn" onclick="closeModal()">Close</button>
+    </div>
+  </div>
+  <div id="modal-body"></div>
+</dialog>
+
+<script>
+const COCO_EDGES = [[0,1],[0,2],[1,3],[2,4],[5,6],[5,7],[7,9],[6,8],[8,10],[5,11],[6,12],[11,12],[11,13],[13,15],[12,14],[14,16]];
+const HAND_EDGES = [[0,1],[1,2],[2,3],[3,4],[0,5],[5,6],[6,7],[7,8],[5,9],[9,10],[10,11],[11,12],[9,13],[13,14],[14,15],[15,16],[13,17],[0,17],[17,18],[18,19],[19,20]];
+
+let activeTab = 'live';
+let liveState = null;
+
+// ---- Tab management & lazy MJPEG mounting (0% idle CPU when not watching!) ----
+function setStreamsForTab(tab) {
+  const imgs = document.querySelectorAll('img[data-stream]');
+  imgs.forEach(img => {
+    const panel = img.closest('.tab-panel');
+    const shouldRun = panel && panel.id === 'tab-' + tab;
+    if (shouldRun) {
+      if (!img.getAttribute('src')) img.setAttribute('src', img.dataset.stream + '?t=' + Date.now());
+    } else {
+      if (img.getAttribute('src')) img.removeAttribute('src');
+    }
+  });
+}
+
+document.querySelectorAll('nav.tabs button').forEach(btn => {
+  btn.addEventListener('click', () => {
+    activeTab = btn.dataset.tab;
+    document.querySelectorAll('nav.tabs button').forEach(b => b.classList.toggle('active', b === btn));
+    document.querySelectorAll('.tab-panel').forEach(p => p.classList.toggle('active', p.id === 'tab-' + activeTab));
+    setStreamsForTab(activeTab);
+    if (activeTab === 'blackbox') loadSorties();
+    if (activeTab === 'media') loadMedia();
+  });
+});
+
+// ---- SSE Live Telemetry & HUD Renderer ----
+function startSSE() {
+  const es = new EventSource('/api/events');
+  es.onopen = () => document.getElementById('conn-dot').className = 'dot ok';
+  es.onerror = () => document.getElementById('conn-dot').className = 'dot';
+  es.onmessage = (ev) => {
+    liveState = JSON.parse(ev.data);
+    updateTopBar(liveState);
+    if (activeTab === 'live') renderHudOn('hud-live', liveState);
+    if (activeTab === 'rc') renderHudOn('hud-rc', liveState);
+  };
+}
+
+function updateTopBar(s) {
+  document.getElementById('p-state').textContent = s.control ? s.control.state : '--';
+  document.getElementById('p-bat').textContent = s.pmu ? `${s.pmu.battery_v}V · ${s.pmu.battery_pct}% (${s.pmu.battery_ma}mA)` : '--';
+  document.getElementById('p-cpu').textContent = s.cpu_temp_c ? s.cpu_temp_c + '°C' : '--';
+  document.getElementById('p-ddr').textContent = s.ddr_temp_c ? s.ddr_temp_c + '°C' : '--';
+  document.getElementById('p-sync').textContent = (s.sync_ms != null) ? s.sync_ms + 'ms' : '--';
+  if (s.blackbox_gb && s.blackbox_gb[1]) document.getElementById('p-bb').textContent = `${s.blackbox_gb[0]}/${s.blackbox_gb[1]}G`;
+  if (s.internal_gb && s.internal_gb[1]) document.getElementById('p-int').textContent = `${s.internal_gb[0]}/${s.internal_gb[1]}G`;
+
+  const ctrl = s.control;
+  const gim = (ctrl && ctrl.gimbal_imu && ctrl.gimbal_imu.valid) ? ctrl.gimbal_imu : s.camera_imu;
+  document.getElementById('t-body').textContent = ctrl ? `${ctrl.roll_deg.toFixed(1)}°/${ctrl.pitch_deg.toFixed(1)}°/${ctrl.yaw_deg.toFixed(1)}°` : '--';
+  document.getElementById('t-gim').textContent = gim ? `${gim.roll_deg.toFixed(1)}°/${gim.pitch_deg.toFixed(1)}°/${gim.yaw_deg.toFixed(1)}°` : '--';
+  document.getElementById('t-vio').textContent = s.robot_pose ? `${s.robot_pose.pos_xyz[0].toFixed(2)},${s.robot_pose.pos_xyz[1].toFixed(2)},${s.robot_pose.pos_xyz[2].toFixed(2)}m` : '--';
+  document.getElementById('t-tgt').textContent = s.targets ? String(s.targets.count) : '0';
+  document.getElementById('t-gest').textContent = (s.gesture && (s.gesture.motion_valid || s.gesture.event_valid))
+    ? `${s.gesture.label} (${Math.round(s.gesture.confidence*100)}%)` : 'idle';
+
+  if (s.cams) {
+    for (const k of ['front','left','right','depth']) {
+      const c = s.cams[k];
+      if (!c) continue;
+      const elH = document.getElementById('h-' + k);
+      if (elH) elH.textContent = `${c.width||'-'}×${c.height||'-'} · ${c.fps} fps · ${(c.kbps/1000).toFixed(2)} Mbps`;
+    }
+    const cs = s.cam_status;
+    document.getElementById('m-front').innerHTML = `seq=<b>${s.cams.front.seq}</b>` +
+      (cs ? ` · lux=<b>${cs.cam_lux}</b> · EIS=${cs.cam_eis?'ON':'OFF'}` : '');
+    document.getElementById('m-left').innerHTML = `seq=<b>${s.cams.left.seq}</b> · ${s.cams.left.fps} fps`;
+    document.getElementById('m-right').innerHTML = `seq=<b>${s.cams.right.seq}</b> · ${s.cams.right.fps} fps`;
+  }
+  if (s.depth) {
+    document.getElementById('m-depth').innerHTML = `center=<b>${s.depth.center_m}m</b> · min=<b>${s.depth.min_m}m</b> · avg=${s.depth.median_m}m`;
+  }
+}
+
+function drawHorizon(ctx, w, h, rollDeg, pitchDeg, yawDeg, bodyRpy) {
+  ctx.save();
+  const cx = w * 0.5, cy = h * 0.5, pxPerDeg = h / 60.0;
+  ctx.save();
+  ctx.beginPath(); ctx.rect(w * 0.22, h * 0.16, w * 0.56, h * 0.68); ctx.clip();
+  ctx.translate(cx, cy); ctx.rotate((-rollDeg * Math.PI) / 180.0);
+
+  const y0 = pitchDeg * pxPerDeg;
+  ctx.strokeStyle = 'rgba(52,211,153,0.85)'; ctx.lineWidth = 1.8;
+  ctx.beginPath();
+  ctx.moveTo(-w * 0.22, y0); ctx.lineTo(-26, y0);
+  ctx.moveTo(26, y0); ctx.lineTo(w * 0.22, y0);
+  ctx.stroke();
+
+  ctx.font = '600 11px ui-monospace, Menlo, monospace'; ctx.textBaseline = 'middle';
+  for (let deg = -30; deg <= 30; deg += 10) {
+    if (deg === 0) continue;
+    const y = (pitchDeg - deg) * pxPerDeg;
+    const hw = deg % 20 === 0 ? 48 : 30;
+    ctx.strokeStyle = deg > 0 ? 'rgba(56,189,248,0.72)' : 'rgba(251,191,36,0.72)';
+    ctx.lineWidth = 1.3; ctx.setLineDash(deg < 0 ? [5,4] : []);
+    ctx.beginPath(); ctx.moveTo(-hw, y); ctx.lineTo(-14, y); ctx.moveTo(14, y); ctx.lineTo(hw, y); ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.fillStyle = 'rgba(52,211,153,0.9)';
+    ctx.textAlign = 'right'; ctx.fillText((deg>0?'+':'')+deg, -hw-4, y);
+    ctx.textAlign = 'left';  ctx.fillText((deg>0?'+':'')+deg, hw+4, y);
+  }
+  ctx.restore();
+
+  // Reticle
+  ctx.strokeStyle = 'rgba(255,255,255,0.9)'; ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(cx-20, cy); ctx.lineTo(cx-7, cy); ctx.lineTo(cx-7, cy+5);
+  ctx.moveTo(cx+20, cy); ctx.lineTo(cx+7, cy); ctx.lineTo(cx+7, cy+5);
+  ctx.stroke();
+  ctx.fillStyle = '#34d399'; ctx.beginPath(); ctx.arc(cx, cy, 2.5, 0, Math.PI*2); ctx.fill();
+
+  // Compass tape
+  const tw = Math.min(w * 0.46, 280), tx = cx - tw/2, ty = 10;
+  ctx.fillStyle = 'rgba(11,14,20,0.68)'; ctx.fillRect(tx, ty, tw, 22);
+  ctx.strokeStyle = 'rgba(56,189,248,0.6)'; ctx.lineWidth = 1; ctx.strokeRect(tx, ty, tw, 22);
+  const hdg = ((yawDeg % 360) + 360) % 360;
+  ctx.save(); ctx.beginPath(); ctx.rect(tx, ty, tw, 22); ctx.clip();
+  ctx.font = '600 10px ui-monospace, Menlo, monospace'; ctx.textAlign = 'center';
+  const base = Math.floor(hdg / 15) * 15;
+  for (let d = base - 75; d <= base + 75; d += 15) {
+    const x = cx + (d - hdg) * 2.5;
+    const norm = ((d % 360) + 360) % 360;
+    ctx.strokeStyle = 'rgba(148,163,184,0.7)';
+    ctx.beginPath(); ctx.moveTo(x, ty+16); ctx.lineTo(x, ty+22); ctx.stroke();
+    let lbl = norm===0?'N':norm===90?'E':norm===180?'S':norm===270?'W':String(norm);
+    ctx.fillStyle = '#e6edf3'; ctx.fillText(lbl, x, ty+12);
+  }
+  ctx.restore();
+  ctx.fillStyle = '#38bdf8';
+  ctx.beginPath(); ctx.moveTo(cx, ty+23); ctx.lineTo(cx-5, ty+29); ctx.lineTo(cx+5, ty+29); ctx.closePath(); ctx.fill();
+
+  // Bottom-left attitude pill
+  ctx.fillStyle = 'rgba(11,14,20,0.74)'; ctx.fillRect(10, h-46, 215, 36);
+  ctx.strokeStyle = 'rgba(56,189,248,0.45)'; ctx.strokeRect(10, h-46, 215, 36);
+  ctx.font = '600 11px ui-monospace, Menlo, monospace'; ctx.textAlign = 'left';
+  ctx.fillStyle = '#38bdf8'; ctx.fillText(`GIM R:${rollDeg.toFixed(1)}° P:${pitchDeg.toFixed(1)}° Y:${yawDeg.toFixed(1)}°`, 16, h-31);
+  if (bodyRpy) {
+    ctx.fillStyle = '#34d399'; ctx.fillText(`BDY R:${bodyRpy[0].toFixed(1)}° P:${bodyRpy[1].toFixed(1)}° Y:${bodyRpy[2].toFixed(1)}°`, 16, h-16);
+  }
+  ctx.restore();
+}
+
+function drawBox(ctx, x, y, bw, bh, color, label) {
+  ctx.save();
+  ctx.strokeStyle = color; ctx.lineWidth = 2; ctx.strokeRect(x, y, bw, bh);
+  const c = Math.min(16, bw*0.2, bh*0.2);
+  ctx.lineWidth = 3.2; ctx.beginPath();
+  ctx.moveTo(x,y+c); ctx.lineTo(x,y); ctx.lineTo(x+c,y);
+  ctx.moveTo(x+bw-c,y); ctx.lineTo(x+bw,y); ctx.lineTo(x+bw,y+c);
+  ctx.moveTo(x,y+bh-c); ctx.lineTo(x,y+bh); ctx.lineTo(x+c,y+bh);
+  ctx.moveTo(x+bw-c,y+bh); ctx.lineTo(x+bw,y+bh); ctx.lineTo(x+bw,y+bh-c);
+  ctx.stroke();
+  if (label) {
+    ctx.font = '700 11px ui-monospace, Menlo, monospace';
+    const tw = ctx.measureText(label).width + 10;
+    const ly = Math.max(18, y - 3);
+    ctx.fillStyle = color; ctx.fillRect(x, ly-16, tw, 16);
+    ctx.fillStyle = '#0b0e14'; ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
+    ctx.fillText(label, x+5, ly-8);
+  }
+  ctx.restore();
+}
+
+function drawSkel(ctx, pts, edges, w, h, color, minC) {
+  ctx.save(); ctx.strokeStyle = color; ctx.lineWidth = 2;
+  for (const [a,b] of edges) {
+    if (a>=pts.length || b>=pts.length) continue;
+    if (pts[a][2]<minC || pts[b][2]<minC) continue;
+    ctx.beginPath(); ctx.moveTo(pts[a][0]*w, pts[a][1]*h); ctx.lineTo(pts[b][0]*w, pts[b][1]*h); ctx.stroke();
+  }
+  ctx.fillStyle = '#fff';
+  for (const p of pts) {
+    if (p[2]<minC) continue;
+    ctx.beginPath(); ctx.arc(p[0]*w, p[1]*h, 2.8, 0, Math.PI*2); ctx.fill();
+  }
+  ctx.restore();
+}
+
+function renderHudOn(canvasId, s) {
+  const canvas = document.getElementById(canvasId);
+  if (!canvas || !s) return;
+  const rect = canvas.getBoundingClientRect();
+  const dpr = window.devicePixelRatio || 1;
+  const cw = Math.max(1, Math.round(rect.width * dpr));
+  const ch = Math.max(1, Math.round(rect.height * dpr));
+  if (canvas.width !== cw || canvas.height !== ch) { canvas.width = cw; canvas.height = ch; }
+  const ctx = canvas.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  const w = rect.width, h = rect.height;
+  ctx.clearRect(0, 0, w, h);
+
+  const ages = s.ages_s || {};
+  if (document.getElementById('opt-horizon').checked) {
+    const ctrl = s.control;
+    const gim = (ctrl && ctrl.gimbal_imu && ctrl.gimbal_imu.valid) ? ctrl.gimbal_imu : s.camera_imu;
+    const body = ctrl ? [ctrl.roll_deg, ctrl.pitch_deg, ctrl.yaw_deg] : null;
+    if (gim) drawHorizon(ctx, w, h, gim.roll_deg, gim.pitch_deg, gim.yaw_deg, body);
+  }
+  if (document.getElementById('opt-bbox').checked && s.targets && (ages.targets ?? 99) < 2.0) {
+    for (const t of s.targets.targets || []) {
+      const bw = t.w * w, bh = t.h * h;
+      drawBox(ctx, t.cx*w - bw/2, t.cy*h - bh/2, bw, bh, t.state_id===1?'#34d399':'#38bdf8', `ID ${t.id} · ${t.state}`);
+    }
+  }
+  if (document.getElementById('opt-pose').checked) {
+    if (s.keypoints && (ages.keypoints ?? 99) < 2.0 && s.keypoints.keypoints) {
+      drawSkel(ctx, s.keypoints.keypoints, COCO_EDGES, w, h, 'rgba(244,114,182,0.9)', 0.25);
+    }
+    const g = s.gesture;
+    if (g && (ages.gesture ?? 99) < 2.5) {
+      if (g.left_roi_xywh) drawBox(ctx, g.left_roi_xywh[0]*w, g.left_roi_xywh[1]*h, g.left_roi_xywh[2]*w, g.left_roi_xywh[3]*h, '#fbbf24', 'L-Hand');
+      if (g.right_roi_xywh) drawBox(ctx, g.right_roi_xywh[0]*w, g.right_roi_xywh[1]*h, g.right_roi_xywh[2]*w, g.right_roi_xywh[3]*h, '#a78bfa', 'R-Hand');
+      if (g.left_hand21) drawSkel(ctx, g.left_hand21, HAND_EDGES, w, h, '#fbbf24', 0.1);
+      if (g.right_hand21) drawSkel(ctx, g.right_hand21, HAND_EDGES, w, h, '#a78bfa', 0.1);
+      if (g.motion_valid || g.event_valid) {
+        const badge = `GESTURE: ${g.label} (${Math.round(g.confidence*100)}%)`;
+        ctx.font = '700 12px ui-monospace, Menlo, monospace';
+        const tw = ctx.measureText(badge).width + 18;
+        ctx.fillStyle = 'rgba(244,114,182,0.92)'; ctx.fillRect(w-tw-10, 10, tw, 24);
+        ctx.fillStyle = '#0b0e14'; ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
+        ctx.fillText(badge, w-tw-1, 22);
+      }
+    }
+  }
+}
+
+async function restartCamera() {
+  if (!confirm('Restart md_camera on Beni?')) return;
+  const r = await fetch('/api/system/restart-camera', { method: 'POST' });
+  alert(r.ok ? 'md_camera restarted!' : 'Failed: ' + await r.text());
+}
+
+// ---- TAB 2: REMOTE CONTROL ----
+let rcArmed = false;
+const rcState = {
+  vel_x: 0, vel_y: 0, yaw_rate: 0, gimbal_yaw: 0, gimbal_pitch: 0,
+  height: 0.28, pitch_angle: 0, roll_angle: 0, loco_profile: 1,
+  action_trigger: 0, target_state: 0, jump_height: 0.18, jump_distance: 0.0
+};
+const keysDown = new Set();
+
+async function toggleArm() {
+  rcArmed = !rcArmed;
+  const r = await fetch('/api/ctrl/engage', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({ engaged: rcArmed })
+  });
+  const btn = document.getElementById('btn-arm');
+  btn.textContent = rcArmed ? 'DISARM RC' : 'ARM RC';
+  btn.className = rcArmed ? 'btn good' : 'btn warn';
+}
+
+async function triggerEStop() {
+  rcArmed = false;
+  rcState.vel_x = rcState.vel_y = rcState.yaw_rate = rcState.action_trigger = 0;
+  rcState.target_state = 0;
+  await fetch('/api/ctrl/estop', { method: 'POST' });
+  const btn = document.getElementById('btn-arm');
+  btn.textContent = 'ARM RC'; btn.className = 'btn warn';
+}
+
+function setTargetState(st) { rcState.target_state = st; }
+function triggerJump() { rcState.action_trigger = 1; }
+
+function bindStick(padId, knobId, onMove) {
+  const pad = document.getElementById(padId), knob = document.getElementById(knobId);
+  let active = false;
+  const setPos = (nx, ny) => {
+    const r = 62;
+    knob.style.left = (63 + nx * r) + 'px';
+    knob.style.top  = (63 + ny * r) + 'px';
+    onMove(nx, ny);
+  };
+  const handle = (ev) => {
+    const rect = pad.getBoundingClientRect();
+    const cx = rect.left + rect.width/2, cy = rect.top + rect.height/2;
+    const pt = ev.touches ? ev.touches[0] : ev;
+    let nx = (pt.clientX - cx) / 62, ny = (pt.clientY - cy) / 62;
+    const mag = Math.hypot(nx, ny);
+    if (mag > 1) { nx /= mag; ny /= mag; }
+    setPos(nx, ny);
+  };
+  pad.addEventListener('pointerdown', (e) => { active = true; pad.setPointerCapture(e.pointerId); handle(e); });
+  pad.addEventListener('pointermove', (e) => { if (active) handle(e); });
+  pad.addEventListener('pointerup',   () => { active = false; setPos(0, 0); });
+  pad.addEventListener('pointercancel', () => { active = false; setPos(0, 0); });
+}
+
+let stickL = [0, 0], stickR = [0, 0];
+bindStick('stick-left',  'knob-left',  (x, y) => { stickL = [x, y]; });
+bindStick('stick-right', 'knob-right', (x, y) => { stickR = [x, y]; });
+
+window.addEventListener('keydown', e => { if (activeTab === 'rc') keysDown.add(e.key.toLowerCase()); });
+window.addEventListener('keyup',   e => keysDown.delete(e.key.toLowerCase()));
+window.addEventListener('blur', () => { keysDown.clear(); stickL = [0,0]; stickR = [0,0]; });
+
+setInterval(async () => {
+  if (activeTab !== 'rc') return;
+  let vx = -stickL[1], vy = -stickL[0], yaw = -stickR[0], gp = -stickR[1];
+  if (keysDown.has('w')) vx += 0.8;
+  if (keysDown.has('s')) vx -= 0.8;
+  if (keysDown.has('a')) vy += 0.6;
+  if (keysDown.has('d')) vy -= 0.6;
+  if (keysDown.has('q') || keysDown.has('arrowleft'))  yaw += 1.2;
+  if (keysDown.has('e') || keysDown.has('arrowright')) yaw -= 1.2;
+
+  const gps = navigator.getGamepads ? navigator.getGamepads() : [];
+  let gpName = 'none';
+  for (const g of gps) {
+    if (!g) continue;
+    gpName = g.id.slice(0, 28);
+    const dz = v => Math.abs(v) < 0.12 ? 0 : v;
+    vx  += -dz(g.axes[1] || 0);
+    vy  += -dz(g.axes[0] || 0);
+    yaw += -dz(g.axes[2] || 0) * 1.5;
+    if (Math.abs(dz(g.axes[3] || 0)) > 0) gp = -dz(g.axes[3]);
+    break;
+  }
+  document.getElementById('rc-gp-status').textContent = `Keyboard: WASD + Q/E · Gamepad: ${gpName}`;
+
+  const scale = rcState.loco_profile === 2 ? 1.2 : rcState.loco_profile === 0 ? 0.5 : 0.85;
+  rcState.vel_x = Math.max(-1.5, Math.min(1.5, vx * scale));
+  rcState.vel_y = Math.max(-1.0, Math.min(1.0, vy * scale));
+  rcState.yaw_rate = Math.max(-2.0, Math.min(2.0, yaw));
+  if (Math.abs(gp) > 0.05) rcState.gimbal_pitch = Math.max(-0.7, Math.min(0.7, gp * 0.6));
+
+  document.getElementById('rc-cmd-readout').textContent =
+    `${rcArmed ? 'ARMED' : 'DISARMED'} · Vx=${rcState.vel_x.toFixed(2)} Vy=${rcState.vel_y.toFixed(2)} Yaw=${rcState.yaw_rate.toFixed(2)} H=${rcState.height.toFixed(2)}m St=${rcState.target_state}`;
+
+  if (rcArmed) {
+    try {
+      await fetch('/api/ctrl/cmd', {
+        method: 'POST', headers: {'Content-Type':'application/json'},
+        body: JSON.stringify(rcState)
+      });
+      rcState.action_trigger = 0;
+    } catch (e) {}
+  }
+}, 80);
+
+// ---- TAB 3: BLACKBOX REPLAY & SORTIES ----
+let currentSortie = null;
+let replayData = null;
+let replayIdx = 0;
+let replayTimer = null;
+
+function fmtBytes(b) {
+  if (b >= 1e9) return (b/1e9).toFixed(2) + ' GB';
+  if (b >= 1e6) return (b/1e6).toFixed(1) + ' MB';
+  if (b >= 1e3) return (b/1e3).toFixed(0) + ' KB';
+  return b + ' B';
+}
+
+async function loadSorties() {
+  const r = await fetch('/api/sorties');
+  const d = await r.json();
+  document.getElementById('btn-clean-fw').textContent = `Clean /blackbox/firmware cache (${d.firmware_cache_mb} MB)`;
+  document.getElementById('sortie-count').textContent = `${(d.sorties||[]).length} sorties`;
+  const list = document.getElementById('sortie-list');
+  list.innerHTML = '';
+  for (const s of d.sorties || []) {
+    const m = s.metadata || {};
+    const div = document.createElement('div');
+    div.className = 'sortie-item' + (currentSortie === s.id ? ' selected' : '');
+    const dur = m.duration || '--';
+    const start = (m.sortie_start_timestamp || '').replace('T', ' ').slice(0, 19);
+    const fw = (m.x5_version || '').match(/v\d+\.\d+\.\d+\.\d+/i)?.[0] || '';
+    div.innerHTML = `
+      <div class="sortie-top">
+        <b>${s.id}</b>
+        <div>
+          ${s.active ? '<span class="badge live">ACTIVE</span>' : ''}
+          ${s.hms_faults > 0 ? `<span class="badge warn">${s.hms_faults} faults</span>` : ''}
+          <span class="badge">${fmtBytes(s.size_bytes)}</span>
+        </div>
+      </div>
+      <div class="sortie-sub">${start || 'no metadata'} · dur=${dur} · ${fw} · ${(s.topic_logs||[]).length} logs · ${s.gesture_frames} gest</div>
+      <div class="rc-row" style="margin-top:3px">
+        <button class="btn good" onclick="event.stopPropagation();openSortie('${s.id}')">Replay</button>
+        <a class="btn" href="/api/sorties/${s.id}/download" onclick="event.stopPropagation()">.tar.gz</a>
+        <button class="btn" onclick="event.stopPropagation();browseSortieFiles('${s.id}')">Files</button>
+        ${s.active ? '' : `<button class="btn danger" onclick="event.stopPropagation();deleteSortie('${s.id}')">Del</button>`}
+      </div>`;
+    div.onclick = () => openSortie(s.id);
+    list.appendChild(div);
+  }
+}
+
+async function openSortie(id) {
+  currentSortie = id;
+  document.getElementById('rp-title').textContent = `Replay: ${id}`;
+  const dl = document.getElementById('rp-dl-btn');
+  dl.href = `/api/sorties/${id}/download`;
+  dl.style.display = 'inline-flex';
+  await loadReplaySummary(id, '');
+}
+
+async function loadReplaySummary(id, fileFilter) {
+  stopReplayPlay();
+  document.getElementById('bb-status').textContent = `Scanning ${id} ${fileFilter || '(all topic logs)'}…`;
+  const url = `/api/sorties/${id}/replay/summary` + (fileFilter ? `?file=${encodeURIComponent(fileFilter)}` : '');
+  const r = await fetch(url);
+  if (!r.ok) {
+    document.getElementById('bb-status').textContent = 'Error: ' + await r.text();
+    return;
+  }
+  replayData = await r.json();
+  const sel = document.getElementById('rp-file-sel');
+  sel.innerHTML = `<option value="">All (${(replayData.files||[]).length} files)</option>` +
+    (replayData.files||[]).map(f => `<option value="${f}" ${f===fileFilter?'selected':''}>${f}</option>`).join('');
+
+  const samples = replayData.samples || [];
+  const scrub = document.getElementById('rp-scrub');
+  scrub.max = Math.max(0, samples.length - 1);
+  scrub.value = 0;
+  replayIdx = 0;
+
+  const topicLines = (replayData.topics||[]).map(t => `${t.mb.toFixed(2).padStart(7)} MB  (${String(t.recs).padStart(7)} recs)  ${t.topic}`).join('\n');
+  const hmsLines = (replayData.hms_events||[]).join('\n');
+  document.getElementById('rp-log').textContent = `=== TOP TOPICS ===\n${topicLines}\n\n=== HMS EVENTS ===\n${hmsLines || '(none)'}`;
+  document.getElementById('bb-status').textContent = `Loaded ${samples.length} seek points for ${id}`;
+  if (samples.length > 0) await seekReplay(0);
+}
+
+function drawTrajectory(samples, idx) {
+  const c = document.getElementById('rp-traj');
+  const ctx = c.getContext('2d');
+  const w = c.width, h = c.height;
+  ctx.fillStyle = '#070a0f'; ctx.fillRect(0, 0, w, h);
+  if (!samples || !samples.length) return;
+  let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+  for (const s of samples) {
+    if (s.x < minX) minX = s.x; if (s.x > maxX) maxX = s.x;
+    if (s.y < minY) minY = s.y; if (s.y > maxY) maxY = s.y;
+  }
+  const span = Math.max(0.5, maxX - minX, maxY - minY);
+  const pad = 24;
+  const scale = Math.min(w - pad*2, h - pad*2) / span;
+  const toXY = (s) => [w/2 + (s.x - (minX+maxX)/2)*scale, h/2 - (s.y - (minY+maxY)/2)*scale];
+
+  // Grid
+  ctx.strokeStyle = 'rgba(35,43,59,0.7)'; ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.moveTo(0, h/2); ctx.lineTo(w, h/2); ctx.moveTo(w/2, 0); ctx.lineTo(w/2, h); ctx.stroke();
+
+  // Path
+  ctx.strokeStyle = '#38bdf8'; ctx.lineWidth = 2;
+  ctx.beginPath();
+  samples.forEach((s, i) => {
+    const [px, py] = toXY(s);
+    if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+  });
+  ctx.stroke();
+
+  // Current position + heading
+  const cur = samples[idx];
+  const [cx, cy] = toXY(cur);
+  ctx.fillStyle = '#34d399';
+  ctx.beginPath(); ctx.arc(cx, cy, 5, 0, Math.PI*2); ctx.fill();
+  const rad = (cur.yaw || 0) * Math.PI / 180;
+  ctx.strokeStyle = '#fbbf24'; ctx.lineWidth = 2.5;
+  ctx.beginPath(); ctx.moveTo(cx, cy); ctx.lineTo(cx + Math.cos(rad)*16, cy - Math.sin(rad)*16); ctx.stroke();
+
+  ctx.fillStyle = '#94a3b8'; ctx.font = '11px ui-monospace, Menlo, monospace';
+  ctx.fillText(`span: ${span.toFixed(2)}m · (${cur.x.toFixed(2)}, ${cur.y.toFixed(2)})`, 8, h - 8);
+}
+
+async function seekReplay(idx) {
+  if (!replayData || !replayData.samples || !replayData.samples.length) return;
+  replayIdx = Math.max(0, Math.min(replayData.samples.length - 1, idx));
+  document.getElementById('rp-scrub').value = replayIdx;
+  const s = replayData.samples[replayIdx];
+  const tot = replayData.samples[replayData.samples.length - 1].t;
+  document.getElementById('rp-time').textContent = `${s.t.toFixed(1)}s / ${tot.toFixed(1)}s`;
+  drawTrajectory(replayData.samples, replayIdx);
+
+  const r = await fetch(`/api/sorties/${currentSortie}/replay/frame?file=${encodeURIComponent(s.file)}&offset=${s.offset}`);
+  if (!r.ok) return;
+  const f = await r.json();
+  if (f.left_jpeg_b64) document.getElementById('rp-left').src = 'data:image/jpeg;base64,' + f.left_jpeg_b64;
+  if (f.depth_jpeg_b64) document.getElementById('rp-depth').src = 'data:image/jpeg;base64,' + f.depth_jpeg_b64;
+  const c = f.control;
+  const d = f.depth;
+  document.getElementById('rp-metrics').innerHTML =
+    `t=<b>${s.t.toFixed(1)}s</b> · state=<b>${c?c.state:s.st}</b> · R/P/Y=<b>${s.roll}°/${s.pitch}°/${s.yaw}°</b> · H=${s.h}m · spd=${s.spd}m/s · tgt=${s.tgt}` +
+    (d ? ` · depth center=<b>${d.center_m}m</b> min=${d.min_m}m` : '');
+}
+
+function stopReplayPlay() {
+  if (replayTimer) { clearInterval(replayTimer); replayTimer = null; }
+  document.getElementById('rp-play-btn').textContent = 'Play';
+}
+function toggleReplayPlay() {
+  if (replayTimer) { stopReplayPlay(); return; }
+  if (!replayData || !replayData.samples.length) return;
+  document.getElementById('rp-play-btn').textContent = 'Pause';
+  replayTimer = setInterval(() => {
+    if (replayIdx + 1 >= replayData.samples.length) { stopReplayPlay(); return; }
+    seekReplay(replayIdx + 1);
+  }, 350);
+}
+
+async function browseSortieFiles(id) {
+  const r = await fetch(`/api/sorties/${id}/files`);
+  const d = await r.json();
+  const lines = (d.files||[]).map(f => `${fmtBytes(f.size).padStart(9)}  ${f.path}`).join('\n');
+  document.getElementById('rp-log').textContent = `=== FILES IN ${id} ===\n` + lines;
+  document.getElementById('rp-files-links').innerHTML =
+    `<a class="btn" href="/api/sorties/${id}/file/manual_metadata.json" target="_blank">metadata.json</a> ` +
+    `<a class="btn" href="/api/sorties/${id}/file/hms/events.log" target="_blank">hms/events.log</a>`;
+}
+
+async function deleteSortie(id) {
+  if (!confirm(`Permanently delete ${id}?`)) return;
+  const r = await fetch(`/api/sorties/${id}`, { method: 'DELETE' });
+  if (!r.ok) alert(await r.text());
+  loadSorties();
+}
+
+async function cleanFirmwareCache() {
+  if (!confirm('Delete leftover OTA files in /blackbox/firmware/?')) return;
+  const r = await fetch('/api/storage/clean-firmware', { method: 'POST' });
+  const d = await r.json();
+  alert(`Freed ${d.freed_mb} MB from /blackbox/firmware`);
+  loadSorties();
+}
+
+// ---- TAB 4: MEDIA & FILES ----
+async function loadMedia() {
+  const r = await fetch('/api/media');
+  const d = await r.json();
+  const vb = document.getElementById('voice-board');
+  vb.innerHTML = (d.voice_clips||[]).map(c =>
+    `<button class="btn" onclick="playAudio('voice','${c}')">${c.replace('.wav','')}</button>`
+  ).join('');
+
+  const grid = document.getElementById('media-grid');
+  grid.innerHTML = '';
+  for (const item of d.items || []) {
+    const card = document.createElement('div');
+    card.className = 'media-card';
+    const fileUrl = `/api/media/file/${item.area}/${encodeURIComponent(item.name)}`;
+    const prevUrl = item.preview_name ? `/api/media/file/${item.area}/${encodeURIComponent(item.preview_name)}` : fileUrl;
+    const thumbHtml = item.has_thumb
+      ? `<img src="/api/media/file/${item.area}/${encodeURIComponent(item.thumb_name)}" loading="lazy" />`
+      : (item.kind === 'audio' ? '🔊' : item.kind === 'video' ? '🎬' : '📄');
+    card.innerHTML = `
+      <div class="media-thumb" onclick="openPreview('${item.area}','${item.name}','${item.kind}','${prevUrl}','${fileUrl}')">${thumbHtml}</div>
+      <div class="media-info">
+        <div class="media-name">${item.name}</div>
+        <div class="media-meta">${item.area} · ${fmtBytes(item.size_bytes)} · ${item.mod_time}</div>
+        <div class="rc-row">
+          <a class="btn" href="${fileUrl}?download=1">Download</a>
+          ${item.kind === 'audio' ? `<button class="btn good" onclick="playAudio('${item.area}','${item.name}')">Play on Beni</button>` : ''}
+          <button class="btn danger" onclick="deleteMedia('${item.area}','${item.name}')">Del</button>
+        </div>
+      </div>`;
+    grid.appendChild(card);
+  }
+}
+
+function openPreview(area, name, kind, prevUrl, fullUrl) {
+  const dlg = document.getElementById('media-modal');
+  document.getElementById('modal-title').textContent = `${name} (${area})`;
+  document.getElementById('modal-dl').href = fullUrl + '?download=1';
+  const body = document.getElementById('modal-body');
+  if (kind === 'video') {
+    body.innerHTML = `<video src="${prevUrl}" controls autoplay playsinline></video>`;
+  } else if (kind === 'photo') {
+    body.innerHTML = `<img src="${fullUrl}" />`;
+  } else if (kind === 'audio') {
+    body.innerHTML = `<audio src="${fullUrl}" controls autoplay style="width:100%"></audio>`;
+  } else {
+    body.innerHTML = `<p>Binary file — click Download Full.</p>`;
+  }
+  dlg.showModal();
+}
+function closeModal() {
+  document.getElementById('modal-body').innerHTML = '';
+  document.getElementById('media-modal').close();
+}
+
+async function deleteMedia(area, name) {
+  if (!confirm(`Delete ${name} from ${area}?`)) return;
+  await fetch(`/api/media/file/${area}/${encodeURIComponent(name)}`, { method: 'DELETE' });
+  loadMedia();
+}
+
+async function playAudio(source, name) {
+  await fetch(`/api/audio/play?source=${encodeURIComponent(source)}&name=${encodeURIComponent(name)}`, { method: 'POST' });
+}
+
+async function uploadFiles(files) {
+  if (!files || !files.length) return;
+  const area = document.getElementById('up-area').value;
+  const fd = new FormData();
+  for (const f of files) fd.append('file', f);
+  const st = document.getElementById('up-status');
+  st.textContent = `Uploading ${files.length} file(s)…`;
+  const r = await fetch(`/api/media/upload?area=${encodeURIComponent(area)}`, { method: 'POST', body: fd });
+  if (r.ok) {
+    const d = await r.json();
+    st.textContent = `Uploaded ${(d.uploaded||[]).length} file(s) to ${area}!`;
+    loadMedia();
+  } else {
+    st.textContent = 'Upload failed: ' + await r.text();
+  }
+}
+
+const dz = document.getElementById('dropzone');
+dz.addEventListener('dragover', e => { e.preventDefault(); dz.classList.add('drag'); });
+dz.addEventListener('dragleave', () => dz.classList.remove('drag'));
+dz.addEventListener('drop', e => { e.preventDefault(); dz.classList.remove('drag'); uploadFiles(e.dataTransfer.files); });
+
+// Init
+setStreamsForTab('live');
+startSSE();
+</script>
+</body>
+</html>
