@@ -130,11 +130,11 @@ class OtaUpgradeTaskContext:
 
     def encode(self) -> bytes:
         return b"".join([
-            _field_varint(1, self.protocol_version),
+            _field_varint(1, self.protocol_version, emit_zero=True),
             _field_str(2, self.upgrade_id),
             _field_str(3, self.device_id),
             _field_str(5, self.sha256),
-            _field_varint(6, self.size),
+            _field_varint(6, self.size, emit_zero=True),
             _field_str(7, self.version),
             _field_str(8, self.original_filename),
         ])
@@ -170,10 +170,10 @@ class OtaUpgradeControlReqData:
 
     def encode(self) -> bytes:
         parts = [
-            _field_varint(1, int(self.control_cmd)),
-            _field_varint(2, self.version_field1),
-            _field_varint(3, self.version_field2),
-            _field_varint(4, self.reserved),
+            _field_varint(1, int(self.control_cmd), emit_zero=True),
+            _field_varint(2, self.version_field1, emit_zero=True),
+            _field_varint(3, self.version_field2, emit_zero=True),
+            _field_varint(4, self.reserved, emit_zero=True),
         ]
         if self.task is not None:
             parts.append(_field_bytes(5, self.task.encode()))
