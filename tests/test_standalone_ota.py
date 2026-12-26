@@ -8,7 +8,7 @@
 # ///
 """
 End-to-end loopback verification of the standalone UCP + Zenoh-over-UCP +
-Protobuf + TUS 1.0.0 OTA pipeline implemented in `tools/customize_fw.py`.
+Protobuf + TUS 1.0.0 OTA pipeline implemented in `tools/ota_client.py`.
 
 Exercises the full wire stack on 127.0.0.1:
   1. UDP UCP handshake (`ucp:sync` <-> `ucp:ack`), reliable channel 3 (DDS)
@@ -206,12 +206,11 @@ def run_test() -> None:
         ucp_port = ucp_srv.ucp.port
 
         try:
-            # 3. Run the actual standalone `tools/customize_fw.py --upload-only` CLI!
+            # 3. Run the actual standalone `tools/ota_client.py` CLI!
             cmd = [
                 "uv",
                 "run",
-                str(REPO_ROOT / "tools" / "customize_fw.py"),
-                "--upload-only",
+                str(REPO_ROOT / "tools" / "ota_client.py"),
                 str(test_zip),
                 "--robot-ip",
                 "127.0.0.1",
@@ -223,12 +222,12 @@ def run_test() -> None:
                 "peer",
             ]
             res = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
-            print("--- customize_fw.py STDOUT ---")
+            print("--- ota_client.py STDOUT ---")
             print(res.stdout)
             if res.stderr:
-                print("--- customize_fw.py STDERR ---")
+                print("--- ota_client.py STDERR ---")
                 print(res.stderr)
-            assert res.returncode == 0, f"customize_fw.py failed with rc={res.returncode}"
+            assert res.returncode == 0, f"ota_client.py failed with rc={res.returncode}"
             assert state["start_seen"], "Mock robot never received OtaControlCmd.START"
             assert state["install_seen"], "Mock robot never received OtaControlCmd.INSTALL"
             received_bytes = bytes(state["received"])  # type: ignore[arg-type]

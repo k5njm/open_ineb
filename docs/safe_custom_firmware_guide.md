@@ -1,6 +1,6 @@
-# Boot Verification Audit & Brick-Resistant Custom Firmware Guide
+# Boot Verification Audit & Safe Firmware Guide
 
-This guide documents the verified boot chain (`uboot.img`, `vbmeta.img`, `ota_process`, and `md_upgrade`) across `V26.10.28.04` and `V26.11.19.01`, and defines the safest path for customizing Beni without bricking the robot.
+This guide documents the verified boot chain (`uboot.img`, `vbmeta.img`, `ota_process`, `md_upgrade`, and `V26.12.22.61` SK3/OP-TEE/`Full7`) across `V26.09.23.03`, `V26.10.28.04`, `V26.11.19.01`, and `V26.12.22.61`, and defines the safest path for gaining owner root without bricking the robot. For a full release-by-release breakdown, see the [Technical Firmware Changelog](firmware_changelog.md).
 
 ---
 
@@ -14,7 +14,7 @@ Parsing `vbmeta.img` (AVB 1.0, RSA-2048 `algo=1`, `flags=0x0`, `rollback_index=0
 
 **Critical finding (`V26.10.28.04` vs `V26.11+`):**
 - On `V26.10.28.04`, `mondo_a` / `mondo_b` (1.0 GB ext4 mounted RW at `/md`) is not covered by `vbmeta.img` or `dm-verity`.
-- **However, on `V26.11+` builds (`dm-verity` / `shared_blocks`):** `mondo.img` may be built with `shared_blocks` (`RO_COMPAT 0x4000`, read-only deduplicated ext4) and/or covered by `dm-verity` (`/etc/lz100-mondo-verity.conf`, `/etc/lz100-mondo-avb`, `vbmeta.img`). Modifying `mondo.img` in-place when `dm-verity` or `shared_blocks` is active—or pairing a `shared_blocks` `mondo.img` with a `system.img` whose `/etc/hb-fstab` mounts `/md` `rw`—causes `/md` to fail to mount at boot. For `V26.11+`, use the unsigned `hbre` partition approach (see [a-bissell/BeniBust](https://github.com/a-bissell/BeniBust)). `tools/customize_fw.py` automatically checks for and refuses `dm-verity` / `shared_blocks` `mondo.img` targets.
+- **However, on `V26.11+` builds (`dm-verity` / `shared_blocks`):** `mondo.img` is built with `shared_blocks` (`RO_COMPAT 0x4000`, read-only deduplicated ext4) and covered by `dm-verity` (`/etc/lz100-mondo-verity.conf`, `/etc/lz100-mondo-avb`, `vbmeta.img`). Modifying `mondo.img` in-place when `dm-verity` or `shared_blocks` is active—or pairing a `shared_blocks` `mondo.img` with a `system.img` that mounts `/md` `rw`—causes `/md` to fail to mount at boot. For `V26.11+`, use the unsigned `hbre` partition approach via **[a-bissell/Latchkey](https://github.com/a-bissell/Latchkey)** (formerly `BeniBust`). Use `tools/fw_safety.py` to inspect any firmware archive offline before flashing.
 
 ### 1.2 What `ota_process` (`/usr/hobot/bin/ota_tool`) Checks
 Analysis of `ota_process` (unstripped AArch64 ELF with DWARF debug info) via `rea` shows:
@@ -46,10 +46,10 @@ Auditing the `V26.12.22.61` (`U3过渡包`) transition bundle (`bootstrap.user_o
    - For SK3 decryption on `V26.09`–`V26.11` (`xkm_legacy_ota_open`), `libkeymanager_ca.so.0` verifies `ota-security.bin.signature` and the 675-byte cloud-fetched `ota-device-envelope.bin` against `ota-k1-public.pem`, asks the OP-TEE TA (`xkm_ecdh_ble`) to compute the ECDH shared secret using the sealed device key, derives the unwrap key via HKDF-SHA256 (`HMAC`), unwraps the firmware AES-256-GCM key (`gcm_open`), and decrypts 64 KiB chunks in userspace. Newer TA-backed firmware (`xkm_open_ota_package` / `xkm_decrypt_ota_chunk`) performs unwrap + chunk decryption inside OP-TEE.
 3. **`Full7` Migration, `ab_sync`, SELinux & Hardware Anti-Rollback eFuse:**
    - `md_upgrade.new`'s `x5_ota_tool/authenticated_launcher.rs` and `migration.rs` orchestrate a `Full7` migration (`LZ110-FULL7-PROD-STOCK-V0`) that verifies `[extensions.x5_bsp].signature_hex` against `/usr/hobot/share/ota/public_key.pem` (pinned SHA-256 `b7ff2a2758bf1a3d6756ad2175cdc5d0d36fb0e65beb86317f80199497470e4a`), migrates `/md` to `lz100_mondo_avb_v1` + SELinux (`/run/lz100-selinux-ready`), supports `ab_sync` (overwriting **both** A/B slots), and runs post-reboot `ota_tool --full7-confirm` with `sec_antirollback_update` / `full7-efuse-*.json` (`drobot_efuse_sec_anti_write`).
-   - `md_upgrade.new` also adds `require_scheme_a_signature` (`false` in `bootstrap`, configurable to `true` in `V26.12.22.61`'s encrypted `mondo.img`), which blocks unsigned `ota_process` patches (including `BeniBust`).
+   - `md_upgrade.new` also adds `require_scheme_a_signature` (`false` in `bootstrap`, configurable to `true` in `V26.12.22.61`'s encrypted `mondo.img`), which blocks unsigned `ota_process` patches (including [Latchkey](https://github.com/a-bissell/Latchkey)).
 
 > [!CAUTION]
-> **Do NOT install `V26.12.22.61` (`U3过渡包`) on a robot you want to keep rootable or rollback-capable.** Because `0300` is SK3-encrypted, `ab_sync` overwrites the fallback A/B slot, and `Full7` boot confirmation (`--full7-confirm` / `sec_antirollback_update`) can increment hardware anti-rollback eFuses, installing it blind risks **irreversibly blocking downgrades to `V26.09`/`V26.10`/`V26.11` and breaking `BeniBust`**.
+> **Do NOT install `V26.12.22.61` (`U3过渡包`) on a robot you want to keep rootable or rollback-capable.** Because `0300` is SK3-encrypted, `ab_sync` overwrites the fallback A/B slot, and `Full7` boot confirmation (`--full7-confirm` / `sec_antirollback_update`) can increment hardware anti-rollback eFuses, installing it blind risks **irreversibly blocking downgrades to `V26.09`/`V26.10`/`V26.11` and breaking [Latchkey](https://github.com/a-bissell/Latchkey)**.
 
 > [!WARNING]
 > **Do NOT blindly install future official Mondo OTA updates** once you unbox Beni. Always archive and audit new releases with `tools/fetch_ota.py` before installing them.
@@ -60,8 +60,8 @@ Auditing the `V26.12.22.61` (`U3过渡包`) transition bundle (`bootstrap.user_o
 
 | Partition(s) | Risk Level | Why |
 | :--- | :--- | :--- |
-| **`mondo_a` / `mondo_b`** (`/md`) | **Lowest** | Not covered by `vbmeta`/`dm-verity`; A/B slotted; contains all Mondo daemons, configs, RL policies, and `/md/etc/authorized_debug_profile` |
-| `hbre_a` / `hbre_b` | Low | Not covered by `vbmeta`, A/B slotted, rarely needs changes |
+| **`hbre_a` / `hbre_b`** (`/usr/hobot`) | **Lowest (`V26.11+` root target)** | Not covered by `vbmeta`/`dm-verity`, A/B slotted; targeted by [Latchkey](https://github.com/a-bissell/Latchkey) so `mondo.img` stays 100% stock |
+| `mondo_a` / `mondo_b` (`/md`) | Low (`V26.09`–`V26.10`) / **High (`V26.11+`)** | Unverified RW ext4 on `V26.09`–`V26.10`, but **`dm-verity` + `shared_blocks` read-only on `V26.11+`** — do not patch in-place on `V26.11+` |
 | `boot_a/b`, `system_a/b`, `vbmeta_a/b` | **High** | Covered by AVB (`vbmeta` RSA-2048 signature) and `dm-verity` (`restart_on_corruption`); modifying without valid signing breaks boot on that slot (though U-Boot A/B should fall back to the other slot) |
 | `miniboot`, `uboot_a/b`, `gpt` | **Critical (Hard-Brick Risk)** | Anti-rollback protected; corrupting early bootloader prevents recovery without UART/USB-boot hardware teardown |
 | `private` | **Critical (Data-Loss Risk)** | Unique per-robot SN tree, factory IMU/stereo/motor calibration, and certs — **never format or overwrite** |
@@ -77,26 +77,16 @@ Auditing the `V26.12.22.61` (`U3过渡包`) transition bundle (`bootstrap.user_o
    - Exact factory firmware version, `board_id`, `batch_id`, and `mondo_partition_size`.
    - Confirm whether `md_upgrade` on the factory build matches our `V26.10.28.04` / `V26.11.19.01` findings.
 
-### Phase 1: Minimal `mondo.img`-Only Unlock (Enabling SSH & ADB Safely)
-Instead of building a full custom OS on day one, make the **smallest possible, reversible modification** to `mondo.img`:
-1. Start from the exact stock `mondo.img` matching your robot's current version (or `V26.10.28.04` / `V26.11.19.01`).
-2. Inside `mondo.img`:
-   - **Remove `/etc/authorized_debug_profile`** — unlocks USB-C ADB (`VID=0x3a29, PID=0x0010`, root `adb shell` with no password required) and allows `S50sshd` to start.
-   - **Add key-only SSH using your own public key** (since `/etc/shadow` in read-only `system.img` has a hashed `root` password and no `/root/.ssh/authorized_keys`): place your public key at `/md/etc/user_authorized_keys` and add a lightweight autostart entry in `/md/bin/` (started by `mdctl.sh`) that runs:
-     ```sh
-     /usr/sbin/sshd -p 2222 -o AuthorizedKeysFile=/md/etc/user_authorized_keys -o PasswordAuthentication=no -o PermitRootLogin=prohibit-password
-     ```
-     This gives passwordless, key-authenticated root SSH over both Wi-Fi (`192.168.7.1:2222`) and USB-C RNDIS (`192.168.123.1:2222`) without modifying `system.img`.
-   - **Leave every other daemon—especially `md_upgrade` and `md_netmanager`—100% untouched** so OTA recovery and Wi-Fi AP stay fully functional.
-3. Package a **minimal `0300` (`X5`) OTA ZIP** whose `data.json` sets:
-   - `"update_partition": ["mondo"]` (ONLY `mondo` — do NOT include `miniboot`, `uboot`, `vbmeta`, `boot`, `system`, or any MCU modules!).
-   - Updated MD5 sum for your modified `mondo.img`.
-4. Upload via `http://192.168.7.1:8080/v2/upgrades/{uuid}/upload` and trigger via `/cmd/ota/upgrade_control_req`.
-   - `ota_process` copies the untouched, signed `uboot`/`vbmeta`/`boot`/`system`/`hbre` to the inactive slot, flashes only your modified `mondo.img` to the inactive slot, and switches slots.
-   - Your original stock slot remains **100% intact** on eMMC.
+### Phase 1: Hardware-Verified Owner Root via [Latchkey](https://github.com/a-bissell/Latchkey)
+`open_ineb` retired its earlier untested `mondo.img` custom firmware patcher (`customize_fw.py`) in favor of **[a-bissell/Latchkey](https://github.com/a-bissell/Latchkey)** (formerly `BeniBust`), which has been verified on live `LZ110` hardware and preserves stock `mondo.img` `dm-verity` integrity:
+
+1. **Archive your stock firmware first** (`tools/fetch_ota.py` and/or pull the cached ZIP from the robot's local `:8085` HTTP service).
+2. **Ensure your robot is on stock `V26.11.19.01`** before applying root — `V26.11.19.01` introduced `/run/lz100-mondo-apps-ready` gating in `S99ota_update_check.sh`, so U-Boot A/B auto-rollback stays intact if a slot ever fails to bring up Mondo services. (If your robot is on `V26.09.x`, step up via stock `V26.10.28.04` → stock `V26.11.19.01` first.)
+3. **Build and dry-run your Latchkey package** from the stock `V26.11.19.01` `0300` archive + matching `U2.1` `hbre.img` (e.g., from `V26.10.28.04`), installing key-only root SSH (`:2222`) into the unsigned `hbre` partition while leaving `boot`, `system`, `vbmeta`, and `mondo` 100% stock and untouched.
+4. **Upload and flash to the inactive A/B slot** using `Latchkey` or `open_ineb`'s standalone `tools/ota_client.py` (UCP + Zenoh-over-UCP + TUS 1.0.0). Your original stock slot remains **100% intact** on eMMC.
 
 > [!WARNING]
-> **Critical Bricking Hazard on `V26.10.x` (`S99ota_update_check.sh`):** `S99ota_update_check.sh` lives in `system.img`, not `mondo.img`. On firmware up to `V26.10.x`, it runs `/usr/hobot/bin/ota_tool -b` **unconditionally** (without checking `/run/lz100-mondo-apps-ready`, which was added in `V26.11.19.01`). That means if a custom `mondo.img` fails to mount `/md` or start `md_netmanager`/`md_upgrade`/`sshd`, `system.img` still boots and **permanently commits the broken slot as `successful_boot=1`**, disabling U-Boot A/B auto-rollback. `tools/customize_fw.py` checks `S99ota_update_check.sh` and blocks ungated builds unless `--allow-ungated-slot-commit` is explicitly passed.
+> **Critical Bricking Hazard on `V26.09.x`–`V26.10.x` (`S99ota_update_check.sh`):** `S99ota_update_check.sh` lives in `system.img`, not `mondo.img`. On firmware up to `V26.10.x`, it runs `/usr/hobot/bin/ota_tool -b` **unconditionally** (without checking `/run/lz100-mondo-apps-ready`, which was added in `V26.11.19.01`). That means if a modified slot fails to mount `/md` or start `md_netmanager`/`md_upgrade`/`sshd`, `system.img` still boots and **permanently commits the broken slot as `successful_boot=1`**, disabling U-Boot A/B auto-rollback. Always check `S99ota_update_check.sh` with `tools/fw_safety.py` and upgrade to stock `V26.11.19.01` before rooting.
 
 ### Phase 2: Full Backup & Iterative Open-Source Development
 Once SSH/ADB is live:

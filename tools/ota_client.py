@@ -20,12 +20,15 @@ Standalone Beni (LZ110) OTA client combining:
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import queue
+import re
 import sys
 import threading
 import time
 import uuid
+import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
@@ -364,3 +367,108 @@ class BeniOtaClient:
                 if prog.data.upgrade_stage >= 4 or prog.data.progress_percent >= 100:
                     return prog
         return last
+
+
+def _detect_zip_version(zip_path: Path) -> str:
+    """Best-effort extraction of `version` from an outer OTA ZIP's `config` TOML."""
+    try:
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            if "config" in zf.namelist():
+                cfg = zf.read("config").decode("utf-8", errors="ignore")
+                m = re.search(r'^\s*version\s*=\s*["\']([^"\']+)["\']', cfg, re.MULTILINE)
+                if m:
+                    return m.group(1)
+    except Exception:
+        pass
+    return "0.0.0.0"
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Standalone UCP + Zenoh-over-UCP + TUS 1.0.0 OTA uploader for Mondo Robotics Beni "
+            "(works with stock OTA ZIPs or packages built by Latchkey)."
+        )
+    )
+    parser.add_argument("zip_path", type=Path, help="Path to outer OTA .zip package")
+    parser.add_argument("--robot-ip", default="192.168.7.1", help="Robot IP (default: 192.168.7.1)")
+    parser.add_argument("--ucp-port", type=int, default=UCP_DEFAULT_PORT, help="Robot UCP UDP port (default: 9007)")
+    parser.add_argument("--http-port", type=int, default=8080, help="Robot HTTP TUS port (default: 8080)")
+    parser.add_argument("--zenoh-mode", default="peer", choices=("peer", "client"), help="Zenoh session mode")
+    parser.add_argument("--version", default=None, help="Version string for OTA task (auto-detected from ZIP config)")
+    parser.add_argument("--device-id", default="", help="Optional device_id for OTA task context")
+    parser.add_argument("--chunk-size", type=int, default=2 * 1024 * 1024, help="TUS chunk size in bytes")
+    parser.add_argument("--no-install", action="store_true", help="Upload via TUS only; skip triggering install")
+    parser.add_argument("--timeout", type=float, default=180.0, help="Install progress timeout in seconds")
+    args = parser.parse_args(argv)
+
+    zip_path: Path = args.zip_path
+    if not zip_path.is_file():
+        print(f"ERROR: OTA package not found: {zip_path}", file=sys.stderr)
+        return 2
+
+    version = args.version or _detect_zip_version(zip_path)
+    total = zip_path.stat().st_size
+    print(f"Connecting to Beni at {args.robot_ip} (UCP :{args.ucp_port}, HTTP :{args.http_port})...")
+
+    with BeniOtaClient(
+        robot_ip=args.robot_ip,
+        ucp_port=args.ucp_port,
+        http_port=args.http_port,
+        zenoh_mode=args.zenoh_mode,
+    ) as client:
+        prep, ctx = client.prepare_upgrade(zip_path, version=version, device_id=args.device_id)
+        print(
+            f"Prepared upgrade_id={prep.upgrade_id} version={version} "
+            f"size={total:,} B resume_offset={prep.offset:,} state={prep.state}"
+        )
+
+        def _on_upload(sent: int, total_bytes: int) -> None:
+            pct = (sent / total_bytes * 100.0) if total_bytes else 100.0
+            print(f"  TUS upload: {sent:,} / {total_bytes:,} bytes ({pct:5.1f}%)")
+
+        client.upload_tus(
+            zip_path,
+            upgrade_id=prep.upgrade_id,
+            upload_token=prep.upload_grant_token,
+            start_offset=prep.offset,
+            chunk_size=args.chunk_size,
+            on_progress=_on_upload,
+        )
+        print("Upload complete.")
+
+        if args.no_install:
+            return 0
+
+        print("Triggering install...")
+        client.trigger_install(
+            upgrade_id=prep.upgrade_id,
+            upload_token=prep.upload_grant_token,
+            task_ctx=ctx,
+        )
+
+        def _on_progress(prog: OtaUpgradeProgress) -> None:
+            if prog.data is not None:
+                stage = STAGE_NAMES.get(prog.data.upgrade_stage, str(prog.data.upgrade_stage))
+                print(
+                    f"  Install progress: stage={stage} ({prog.data.progress_percent}%) "
+                    f"rc={prog.data.return_code}"
+                )
+
+        final = client.monitor_progress(on_update=_on_progress, timeout=args.timeout)
+        if final is None or final.data is None:
+            print("ERROR: Timed out waiting for install completion.", file=sys.stderr)
+            return 1
+        if final.data.return_code != 0 or final.data.upgrade_stage == 5:
+            print(
+                f"ERROR: Robot reported install failure (stage={final.data.upgrade_stage}, "
+                f"rc={final.data.return_code}).",
+                file=sys.stderr,
+            )
+            return 1
+        print("OTA install completed successfully.")
+        return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
