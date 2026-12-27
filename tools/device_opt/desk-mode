@@ -8,12 +8,14 @@ set -u
 
 STATE_FILE="/run/beni_desk_mode"
 
+# Note: intentionally excludes md_sys and md_netmanager so SSH, Wi-Fi STA,
+# and PMU monitoring never bounce when entering or leaving desk mode.
 HEAVY_APPS=(
     md_pnl md_control md_relay md_function_v2 md_pose_estimate
     md_aruco_localization md_camera md_audio md_videotrans
     md_blackbox md_busmon md_uwb_loc md_analytics md_gateway
     md_media_server md_snapback md_hmsd md_upgrade md_admin
-    md_open md_netmanager
+    md_open
 )
 
 set_govs_desk() {
@@ -28,6 +30,28 @@ set_govs_perf() {
     for d in /sys/class/devfreq/3a000000.bpu /sys/class/devfreq/3c000000.gc8000 /sys/class/devfreq/soc:ddrc-freq; do
         [ -w "$d/governor" ] && echo performance > "$d/governor" 2>/dev/null || true
     done
+}
+
+ensure_wifi() {
+    if ! ip -4 addr show wlan0 2>/dev/null | grep -q "inet " && [ -x /blackbox/opt/bin/join-wifi ]; then
+        /blackbox/opt/bin/join-wifi >/dev/null 2>&1 || true
+        sleep 4
+    fi
+    local CH SRC HW_MODE
+    CH=$(iw dev wlan0 info 2>/dev/null | awk '/channel/{print $2; exit}')
+    SRC="/tmp/hostapd.orig.conf"
+    [ -f "$SRC" ] || SRC="/tmp/hostapd.conf"
+    if [ -n "${CH:-}" ] && [ -f "$SRC" ] && ! pgrep -f hostapd >/dev/null 2>&1; then
+        HW_MODE="a"
+        [ "$CH" -le 14 ] 2>/dev/null && HW_MODE="g"
+        grep -v '^ht_capab=' "$SRC" \
+            | sed -e "s/^channel=.*/channel=${CH}/" -e "s/^hw_mode=.*/hw_mode=${HW_MODE}/" \
+            > /tmp/hostapd_sync.conf
+        chmod 600 /tmp/hostapd_sync.conf
+        ip addr add 192.168.7.1/24 dev wlan1 2>/dev/null || true
+        ip link set wlan1 up 2>/dev/null || true
+        /md/deps/hostapd/bin/hostapd -B /tmp/hostapd_sync.conf >/dev/null 2>&1 || true
+    fi
 }
 
 desk_on() {
@@ -49,7 +73,7 @@ desk_on() {
     fi
 
     sleep 2
-    echo "[desk-mode] Active! (SSH :2222, wlan0, md_sys remain live.)"
+    echo "[desk-mode] Active! (SSH :2222, wlan0, md_sys, md_netmanager remain live.)"
     desk_status
 }
 
@@ -58,44 +82,33 @@ desk_off() {
     set_govs_perf
     rm -f "$STATE_FILE"
 
-    # Wake A350 if powered off (boots in ~6s)
+    # 1. Wake A350 if powered off (boots in ~6-10s) and ensure md_usbd is running
     if ! lsusb 2>/dev/null | grep -q "3902:781b"; then
         /blackbox/opt/bin/a350-power on >/dev/null 2>&1 || true
-        for i in $(seq 1 15); do
-            ping -c 1 -W 1 192.168.123.2 >/dev/null 2>&1 && break
+        for _ in $(seq 1 15); do
+            lsusb 2>/dev/null | grep -q "3902:781b" && break
             sleep 1
         done
     fi
+    if ! pidof md_usbd >/dev/null 2>&1; then
+        /etc/init.d/S98usb_host start >/dev/null 2>&1 || true
+        sleep 2
+    fi
 
+    # 2. Restore cam-service.real and let ISP settle BEFORE starting md_camera/md_pnl
     if ! pgrep -x cam-service.real >/dev/null 2>&1; then
         /etc/init.d/S90cam-service start >/dev/null 2>&1 || true
+        sleep 2
     fi
 
-    /usr/bin/mdctl.sh start --all >/dev/null 2>&1 || true
-    if [ -x /md/bin/md_admin ]; then
-        /usr/bin/mdctl.sh start md_admin md_open >/dev/null 2>&1 || true
-    fi
+    # 3. Start ONLY the stopped heavy apps (do NOT touch md_sys or md_netmanager!)
+    for app in "${HEAVY_APPS[@]}"; do
+        [ -x "/md/bin/${app}" ] || continue
+        /usr/bin/mdctl.sh start "$app" >/dev/null 2>&1 || true
+    done
 
-    if ! ip -4 addr show wlan0 2>/dev/null | grep -q "inet " && [ -x /blackbox/opt/bin/join-wifi ]; then
-        /blackbox/opt/bin/join-wifi >/dev/null 2>&1 || true
-        sleep 3
-    fi
-    CH=$(iw dev wlan0 info 2>/dev/null | awk '/channel/{print $2; exit}')
-    SRC="/tmp/hostapd.orig.conf"
-    [ -f "$SRC" ] || SRC="/tmp/hostapd.conf"
-    if [ -n "${CH:-}" ] && [ -f "$SRC" ] && ! pgrep -f hostapd >/dev/null 2>&1; then
-        HW_MODE="a"
-        [ "$CH" -le 14 ] 2>/dev/null && HW_MODE="g"
-        grep -v '^ht_capab=' "$SRC" \
-            | sed -e "s/^channel=.*/channel=${CH}/" -e "s/^hw_mode=.*/hw_mode=${HW_MODE}/" \
-            > /tmp/hostapd_sync.conf
-        chmod 600 /tmp/hostapd_sync.conf
-        ip addr add 192.168.7.1/24 dev wlan1 2>/dev/null || true
-        ip link set wlan1 up 2>/dev/null || true
-        /md/deps/hostapd/bin/hostapd -B /tmp/hostapd_sync.conf >/dev/null 2>&1 || true
-    fi
-
-    sleep 2
+    sleep 3
+    ensure_wifi
     echo "[desk-mode] Full robot mode restored!"
     desk_status
 }
