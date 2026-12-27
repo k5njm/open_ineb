@@ -222,6 +222,7 @@ func main() {
 	mux.HandleFunc("/api/leds/files", leds.HandleFiles)
 	mux.HandleFunc("/api/leds/live", leds.HandleLiveHold)
 	mux.HandleFunc("/api/leds/play", leds.HandleLivePlay)
+	mux.HandleFunc("/api/leds/effect", leds.HandleEffect)
 	mux.HandleFunc("/api/leds/stop", leds.HandleStop)
 	mux.HandleFunc("/api/leds/restore/", func(w http.ResponseWriter, r *http.Request) {
 		name := strings.TrimPrefix(r.URL.Path, "/api/leds/restore/")

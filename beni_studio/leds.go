@@ -65,6 +65,31 @@ func BuildLedCtrlPacket(seq uint32, tsNS uint64, leds [14]uint32) []byte {
 	return buf
 }
 
+// BuildLedEffectCtrlPacket builds the hardware-verified 176-byte /cmd/led/effect_ctrl payload:
+//   - 40-byte wire header <IIIIQQQ: (0x00010201, 0x1b1a, 0, 136, ts_ns, ts_ns, ts_ns)
+//   - 136-byte body: <IBBH (0, action, play_count, 0) + 128-byte null-padded csv_path
+// Actions: 0=play_csv (play_count=0 -> infinite loop), 1=stop, 2=pause, 3=resume.
+func BuildLedEffectCtrlPacket(tsNS uint64, action, playCount uint8, csvPath string) []byte {
+	buf := make([]byte, 176)
+	binary.LittleEndian.PutUint32(buf[0:4], 0x00010201)
+	binary.LittleEndian.PutUint32(buf[4:8], 0x1b1a)
+	binary.LittleEndian.PutUint32(buf[8:12], 0)
+	binary.LittleEndian.PutUint32(buf[12:16], 136)
+	binary.LittleEndian.PutUint64(buf[16:24], tsNS)
+	binary.LittleEndian.PutUint64(buf[24:32], tsNS)
+	binary.LittleEndian.PutUint64(buf[32:40], tsNS)
+
+	binary.LittleEndian.PutUint32(buf[40:44], 0)
+	buf[44] = action
+	buf[45] = playCount
+	binary.LittleEndian.PutUint16(buf[46:48], 0)
+	if len(csvPath) > 127 {
+		csvPath = csvPath[:127]
+	}
+	copy(buf[48:176], csvPath)
+	return buf
+}
+
 func isStockBackupName(name string) bool {
 	return strings.HasSuffix(strings.ToLower(name), "_stock.csv")
 }
@@ -572,7 +597,8 @@ func (lc *LedController) HandleFile(w http.ResponseWriter, r *http.Request, name
 		})
 	case http.MethodPost, http.MethodPut:
 		var body struct {
-			Frames []LedFrame `json:"frames"`
+			Frames      []LedFrame `json:"frames"`
+			ApplyNative bool       `json:"apply_native"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
@@ -587,11 +613,24 @@ func (lc *LedController) HandleFile(w http.ResponseWriter, r *http.Request, name
 			http.Error(w, err.Error(), code)
 			return
 		}
+		reloaded := false
+		if body.ApplyNative || name == "led_daily.csv" {
+			if p, err := lc.store.safePath(name); err == nil {
+				lc.mu.Lock()
+				lc.mode = "idle"
+				lc.stopProcLocked()
+				lc.mu.Unlock()
+				if lc.PublishNativeEffect(0, 0, p) == nil {
+					reloaded = true
+				}
+			}
+		}
 		writeJSON(w, map[string]any{
-			"ok":          true,
-			"name":        name,
-			"frame_count": len(body.Frames),
-			"backed_up":   backedUp,
+			"ok":           true,
+			"name":         name,
+			"frame_count":  len(body.Frames),
+			"backed_up":    backedUp,
+			"hot_reloaded": reloaded,
 		})
 	case http.MethodDelete:
 		if err := lc.store.DeleteCustom(name); err != nil {
@@ -604,6 +643,64 @@ func (lc *LedController) HandleFile(w http.ResponseWriter, r *http.Request, name
 	}
 }
 
+func (lc *LedController) PublishNativeEffect(action, playCount uint8, csvPath string) error {
+	pkt := BuildLedEffectCtrlPacket(uint64(time.Now().UnixNano()), action, playCount, csvPath)
+	cmd := exec.Command("/md/bin/md_busmon", "topic", "publish", "-t", "/cmd/led/effect_ctrl", "-d", hex.EncodeToString(pkt), "-c", "1")
+	cmd.Env = append(cmd.Environ(), "LD_LIBRARY_PATH=/md/lib:/usr/hobot/lib")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("%s: %w", strings.TrimSpace(string(out)), err)
+	}
+	return nil
+}
+
+func (lc *LedController) HandleEffect(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "POST required", http.StatusMethodNotAllowed)
+		return
+	}
+	var body struct {
+		Action    uint8  `json:"action"`     // 0=play_csv, 1=stop, 2=pause, 3=resume
+		PlayCount uint8  `json:"play_count"` // 0=infinite loop
+		Name      string `json:"name"`       // e.g. "led_daily.csv"
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if body.Action > 3 {
+		http.Error(w, "action must be 0..3", http.StatusBadRequest)
+		return
+	}
+	var fullPath string
+	if body.Action == 0 {
+		p, err := lc.store.safePath(body.Name)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if _, err := os.Stat(p); err != nil {
+			http.Error(w, "CSV file not found", http.StatusNotFound)
+			return
+		}
+		fullPath = p
+	}
+
+	// Release any ctrl_oneway live override so md_sys immediately takes control
+	lc.mu.Lock()
+	lc.mode = "idle"
+	lc.activeName = ""
+	lc.playFrames = nil
+	lc.stopProcLocked()
+	lc.mu.Unlock()
+
+	if err := lc.PublishNativeEffect(body.Action, body.PlayCount, fullPath); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, map[string]any{"ok": true, "action": body.Action, "play_count": body.PlayCount, "path": fullPath})
+}
+
 func (lc *LedController) HandleRestore(w http.ResponseWriter, r *http.Request, name string) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "POST required", http.StatusMethodNotAllowed)
@@ -613,7 +710,16 @@ func (lc *LedController) HandleRestore(w http.ResponseWriter, r *http.Request, n
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	writeJSON(w, map[string]any{"ok": true, "restored": name})
+	// If restoring led_daily.csv, hot-reload md_sys native idle eyes immediately
+	reloaded := false
+	if name == "led_daily.csv" {
+		if p, err := lc.store.safePath(name); err == nil {
+			if lc.PublishNativeEffect(0, 0, p) == nil {
+				reloaded = true
+			}
+		}
+	}
+	writeJSON(w, map[string]any{"ok": true, "restored": name, "hot_reloaded": reloaded})
 }
 
 func (lc *LedController) HandleLiveHold(w http.ResponseWriter, r *http.Request) {

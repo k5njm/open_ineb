@@ -1701,7 +1701,7 @@ async function loadLedFiles() {
       <div class="sortie-sub">${f.frame_count} frames · ${durS}s · ${fmtBytes(f.size_bytes)}</div>
       <div class="rc-row" style="margin-top:3px">
         <button class="btn good" onclick="event.stopPropagation();loadLedFile('${f.name}')">Load</button>
-        <button class="btn" onclick="event.stopPropagation();playSavedLed('${f.name}')">Play on Beni</button>
+        <button class="btn" title="Hot-load into md_sys native CSV player (0% studio CPU)" onclick="event.stopPropagation();ledApplyNative('${f.name}')">Native Play</button>
         ${f.has_stock_backup ? `<button class="btn warn" onclick="event.stopPropagation();ledRestoreStock('${f.name}')">Restore</button>` : ''}
       </div>`;
     div.onclick = () => loadLedFile(f.name);
@@ -1740,6 +1740,23 @@ async function playSavedLed(name) {
   }
 }
 
+async function ledApplyNative(name) {
+  ledLiveSync = false;
+  const b = document.getElementById('led-live-sync');
+  if (b) { b.textContent = 'Live Sync to Beni: OFF'; b.className = 'btn'; }
+  const r = await fetch('/api/leds/effect', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({ action: 0, play_count: 0, name })
+  });
+  if (r.ok) {
+    document.getElementById('led-hw-badge').textContent = `NATIVE: ${name}`;
+    document.getElementById('led-hw-badge').className = 'badge live';
+    document.getElementById('led-save-status').textContent = `md_sys native player hot-loaded ${name} (infinite loop).`;
+  } else {
+    alert('Native play failed: ' + await r.text());
+  }
+}
+
 async function ledSaveCSV() {
   const name = document.getElementById('led-save-name').value.trim();
   if (!/^led_[a-zA-Z0-9][a-zA-Z0-9_-]*\.csv$/.test(name)) {
@@ -1748,15 +1765,16 @@ async function ledSaveCSV() {
   if (/_stock\.csv$/i.test(name)) {
     alert('Cannot overwrite protected *_stock.csv backups!'); return;
   }
-  if (!confirm(`Save ${ledFrames.length} frames to /md/etc/${name}?\n(Existing stock files are automatically backed up to *_stock.csv first.)`)) return;
+  if (!confirm(`Save ${ledFrames.length} frames to /md/etc/${name}?\n(Existing stock files are automatically backed up to *_stock.csv first, and led_daily.csv hot-reloads in md_sys.)`)) return;
   const r = await fetch(`/api/leds/file/${encodeURIComponent(name)}`, {
     method: 'POST', headers: {'Content-Type':'application/json'},
-    body: JSON.stringify({ frames: ledFrames })
+    body: JSON.stringify({ frames: ledFrames, apply_native: true })
   });
   if (!r.ok) { alert('Save failed: ' + await r.text()); return; }
   const d = await r.json();
   ledCurrentFile = name;
-  const msg = d.backed_up ? `Saved ${name} (backed up original to ${d.backed_up})` : `Saved ${name} (${d.frame_count} frames)`;
+  let msg = d.backed_up ? `Saved ${name} (backed up original to ${d.backed_up})` : `Saved ${name} (${d.frame_count} frames)`;
+  if (d.hot_reloaded) msg += ' · hot-reloaded in md_sys!';
   document.getElementById('led-save-status').textContent = msg;
   loadLedFiles();
 }

@@ -48,6 +48,30 @@ func TestBuildLedCtrlPacket(t *testing.T) {
 	}
 }
 
+func TestBuildLedEffectCtrlPacket(t *testing.T) {
+	tsNS := uint64(1700000000000000000)
+	pkt := BuildLedEffectCtrlPacket(tsNS, 0, 0, "/md/etc/led_daily.csv")
+	if len(pkt) != 176 {
+		t.Fatalf("expected 176 bytes, got %d", len(pkt))
+	}
+	if got := binary.LittleEndian.Uint32(pkt[0:4]); got != 0x00010201 {
+		t.Fatalf("magic mismatch: 0x%x", got)
+	}
+	if got := binary.LittleEndian.Uint32(pkt[4:8]); got != 0x1b1a {
+		t.Fatalf("topic id mismatch: 0x%x", got)
+	}
+	if got := binary.LittleEndian.Uint32(pkt[12:16]); got != 136 {
+		t.Fatalf("body len mismatch: %d", got)
+	}
+	if pkt[44] != 0 || pkt[45] != 0 {
+		t.Fatalf("action/play_count mismatch: %d %d", pkt[44], pkt[45])
+	}
+	gotPath := strings.TrimRight(string(pkt[48:176]), "\x00")
+	if gotPath != "/md/etc/led_daily.csv" {
+		t.Fatalf("csv_path mismatch: %q", gotPath)
+	}
+}
+
 func TestLedCSVRoundtripAndStockProtection(t *testing.T) {
 	dir := t.TempDir()
 	store := NewLedStore(dir)
