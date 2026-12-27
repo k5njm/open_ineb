@@ -43,6 +43,7 @@ func main() {
 	defer rc.Stop()
 
 	leds := NewLedController(NewLedStore(ledDefaultDir))
+	leds.SetFrameSampler(live.SampleFrontJPEG)
 	defer leds.Stop()
 
 	mux := http.NewServeMux()
@@ -181,6 +182,9 @@ func main() {
 		}
 		handleAudioPlay(w, r)
 	})
+	mux.HandleFunc("/api/droid-voice/styles", handleDroidVoiceStyles)
+	mux.HandleFunc("/api/droid-voice/wav", handleDroidVoiceWAV)
+	mux.HandleFunc("/api/droid-voice/play", handleDroidVoicePlay)
 
 	// Web Remote Control & System helpers
 	mux.HandleFunc("/api/ctrl/engage", func(w http.ResponseWriter, r *http.Request) {
@@ -225,6 +229,7 @@ func main() {
 
 	// Eye LED Animation Editor, Safe CSV Store & Live /cmd/led/ctrl_oneway Controller
 	mux.HandleFunc("/api/leds/status", leds.HandleStatus)
+	mux.HandleFunc("/api/leds/brightness", leds.HandleBrightness)
 	mux.HandleFunc("/api/leds/files", leds.HandleFiles)
 	mux.HandleFunc("/api/leds/live", leds.HandleLiveHold)
 	mux.HandleFunc("/api/leds/play", leds.HandleLivePlay)

@@ -12,20 +12,22 @@ Self-hosted, zero-dependency static `aarch64` web application designed to run di
 
 2. **Web Remote Control**
    - Dual virtual joysticks (touch/mouse) + keyboard (`WASD` + `Q/E`/Arrows) + **HTML5 Gamepad API**.
-   - Routes through `md_function_v2`'s native `/cmd/rc/joystick` input (56-byte frame, `islock`/`gear`/`height`/`jump`) so `md_function_v2` remains the single arbitrated producer of `/cmd/control/ctrl_cmd` with smooth ramping and 500 ms UWB remote arbitration.
-   - Explicit **ARM / DISARM**, big red **E-STOP / RELEASE**, posture (`Stand`/`Sit`/`Crouch Low`/`Jump`), gear (`Slow`/`Normal`/`Sport`), height & body-lean sliders, and a **350 ms server-side deadman watchdog**.
+   - Routes at 50 Hz through `md_function_v2`'s native `/cmd/rc/joystick` input with official Beni-SDK upper bits (`b54..55` `max_speed`: `0=Soft/1=Standard/2=Sport`, `b56..57` `nav_flag`: `0=Off/1=Obstacle Avoid/2=Auto-Jump`, `b62` `jump_mode` standing long jump `<0.1 m/s`, and 10-frame jump hold / 0.42 s cooldown) so `md_function_v2` remains the single arbitrated producer of `/cmd/control/ctrl_cmd`.
+   - Explicit **ARM / DISARM**, big red **E-STOP / RELEASE**, posture (`Stand`/`Sit`/`Crouch Low`/`Jump`/`Long Jump`), speed & nav mode toggles, height & body-lean sliders, and a **350 ms server-side deadman watchdog**.
 
 3. **Blackbox Replay & Sortie Manager**
    - Browse all `/blackbox/log/sortie_*` sessions with metadata, size, HMS fault counts, and gesture frame counts.
    - Stream `.tar.gz` downloads on-the-fly, browse/download individual logs, delete old sorties, or clear stale `/blackbox/firmware` OTA cache.
    - **In-browser Sortie Replay:** Fast native scanner builds a seekable timeline from varint-delimited `topic_*.log` files with a 2D top-down VIO trajectory map, synchronized rectified left-eye JPEG thumbnails (`debug_rect_small_l`), 80×60 depth maps (`vae_data`), attitude/speed/target readouts, and HMS fault log.
 
-4. **Media & Speaker Soundboard**
+4. **Media, Star Wars Droid Synth & Speaker Soundboard**
+   - **Star Wars Astromech Synth Soundboard:** Pure-Go 24 kHz mono WAV synthesizer (adapted from `saphid/beni-lab`, MIT) with 3 personas (`Astromech / R2`, `BD-1`, `Chopper`), 21 expressive styles (`affirmative`, `happy`, `excited`, `curious`, `playful`, `giggle`, `alert`, `sad`, `sleepy`, `smug`, `indignant`, `grumble`, `purr`, `greet`, `negative`, `fanfare`, etc.), volume control, browser preview, and direct playback on Beni via `/md/bin/test_audio_file_player`.
    - Gallery of `/mnt/internal/DCIM/100MONDO` (with instant `.thm` thumbnails and inline `.lrv` preview / full `.mp4` Range streaming), `/mnt/internal/audio`, and `/mnt/internal/uploads`.
    - Drag-and-drop multi-file upload directly to `/mnt/internal/`, delete (including companion `.lrv`/`.thm`/`.origin.json`), and click-to-play speaker soundboard for uploaded `.wav` files and built-in `EN-US` voice prompts.
 
-5. **Eye LED Animation Studio**
+5. **Eye LED Animation Studio & Auto Room-Light Dimming**
    - Visual 14-LED SK6812 RGBW **2-3-2 hexagonal flower** faceplate (Viewer's Left `0..6`: top `[6,5]`, middle `[2,3,4]`, bottom `[1,0]`; Right `7..13` in lockstep; CW ring `[6,5,4,0,1,2]`) with click/drag live painting, L↔R mirroring, RGB + Warm White (`W`) sliders, and whole-animation Re-Tint.
+   - **Auto Room-Light Eye Dimming + Manual Brightness Slider:** Samples trimmed-mean room luminance (10–90th percentile) from live front camera frames and smoothly maps `0..255` → `10%..95%` eye brightness (or live manual `0%..100%` override, including dimmed `led_daily.csv` idle eyes).
    - Live hardware preview & playback via `/cmd/led/ctrl_oneway` (112-byte hex frames) and native `md_sys` CSV hot-reload via `/cmd/led/effect_ctrl` (176-byte frames + 1-frame `led_daily.csv` reload kick + `action=4` custom-CSV heartbeat).
    - Safe `/md/etc/led_*.csv` library with automatic `*_stock.csv` backup on first overwrite, write/delete protection on `*_stock.csv`, 1-click **Restore Stock**, timeline editor with RGBW tweening, and 9 hex-aware procedural animation generators (including Clockwise Spinner & Eyelid Blink).
 

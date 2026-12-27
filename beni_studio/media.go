@@ -5,7 +5,6 @@ import (
 	"io"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -264,8 +263,7 @@ func handleAudioPlay(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	go func() {
-		cmd := exec.Command("aplay", "-q", target)
-		_ = cmd.Run()
+		_ = playWavOnBeniSpeaker(target)
 	}()
 	writeJSON(w, map[string]any{"playing": filepath.Base(target)})
 }

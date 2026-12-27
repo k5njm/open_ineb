@@ -342,13 +342,20 @@
           <button id="btn-st-3" class="btn good" onclick="setTargetState(3)">Stand (Active)</button>
           <button id="btn-st-0" class="btn" onclick="setTargetState(0)">Sit / Release</button>
           <button class="btn" onclick="setCrouchHeight()">Crouch Low</button>
-          <button class="btn warn" onclick="triggerJump()">Jump</button>
+          <button class="btn warn" onclick="triggerJump(0)" title="Normal jump (10-frame SDK hold, 0.42s cooldown)">Jump</button>
+          <button class="btn warn" onclick="triggerJump(1)" title="Standing long jump (b62=1, requires <0.1 m/s, 10-frame hold)">Long Jump</button>
         </div>
         <div class="rc-row">
-          <span style="font-size:12px;color:var(--muted)">Gear:</span>
-          <button id="btn-gear-0" class="btn" onclick="setGear(0)">Slow</button>
-          <button id="btn-gear-1" class="btn good" onclick="setGear(1)">Normal</button>
-          <button id="btn-gear-2" class="btn" onclick="setGear(2)">Sport</button>
+          <span style="font-size:12px;color:var(--muted)">Max Speed:</span>
+          <button id="btn-gear-0" class="btn" onclick="setGear(0)">Soft (0)</button>
+          <button id="btn-gear-1" class="btn good" onclick="setGear(1)">Standard (1)</button>
+          <button id="btn-gear-2" class="btn" onclick="setGear(2)">Sport (2)</button>
+        </div>
+        <div class="rc-row">
+          <span style="font-size:12px;color:var(--muted)">Nav Mode:</span>
+          <button id="btn-nav-0" class="btn good" onclick="setNavFlag(0)">Off (0)</button>
+          <button id="btn-nav-1" class="btn" onclick="setNavFlag(1)">Obstacle Avoid (1)</button>
+          <button id="btn-nav-2" class="btn" onclick="setNavFlag(2)">Auto-Jump (2)</button>
         </div>
         <div class="slider-row">
           <span>Height (m)</span>
@@ -454,6 +461,29 @@
 
   <div class="card" style="margin-bottom:12px">
     <div class="card-head">
+      <span class="name">Star Wars Astromech Synth Soundboard (24 kHz Pure-Go)</span>
+      <div class="rc-row">
+        <select id="dv-persona" class="btn" title="Droid voice persona">
+          <option value="astromech">Persona: Astromech (R2)</option>
+          <option value="bd1">Persona: BD-1</option>
+          <option value="chopper">Persona: Chopper</option>
+        </select>
+        <label style="font-size:12px">Vol
+          <input type="range" id="dv-vol" min="0.1" max="1" step="0.05" value="0.85" style="width:76px" oninput="document.getElementById('dv-vol-v').textContent=Math.round(this.value*100)+'%'" />
+          <span id="dv-vol-v">85%</span>
+        </label>
+        <select id="dv-out" class="btn" title="Play on Beni's speaker or audition in browser">
+          <option value="beni">Output: Beni Speaker</option>
+          <option value="browser">Output: Browser Preview</option>
+        </select>
+        <span class="sub" id="dv-status">ready</span>
+      </div>
+    </div>
+    <div id="droid-voice-board" style="padding:10px;display:flex;flex-wrap:wrap;gap:6px"></div>
+  </div>
+
+  <div class="card" style="margin-bottom:12px">
+    <div class="card-head">
       <span class="name">Beni Speaker Soundboard (`/md/etc/voice_packages/EN-US`)</span>
       <span class="sub">Click any clip to play on Beni</span>
     </div>
@@ -470,10 +500,12 @@
     <button class="btn good" onclick="ledPlayOnBeni(true)">Play on Beni (Loop)</button>
     <button class="btn" onclick="ledPlayOnBeni(false)">Play Once</button>
     <button class="btn danger" onclick="ledStopBeni()">Stop / Resume Idle Eyes</button>
-    <label style="margin-left:6px">Brightness
-      <input type="range" id="led-bright" min="0.1" max="1" step="0.05" value="1" style="width:90px" oninput="document.getElementById('led-bright-v').textContent=Math.round(this.value*100)+'%'" />
+    <button id="led-auto-dim" class="btn" onclick="toggleLedAutoDim()" title="Adapt eye brightness (10%-95%) to room light from live front camera frames">Auto Dim: OFF</button>
+    <label style="margin-left:4px">Brightness
+      <input type="range" id="led-bright" min="0" max="1" step="0.05" value="1" style="width:95px" oninput="onLedBrightnessSlider(this.value)" />
       <span id="led-bright-v">100%</span>
     </label>
+    <span id="led-room-badge" class="badge" title="Trimmed-mean room luminance (10-90th pct) from front camera">Room: --</span>
     <span style="flex:1"></span>
     <span id="led-hw-badge" class="badge">HW: IDLE</span>
   </div>
@@ -913,8 +945,8 @@ document.querySelectorAll('nav.tabs button').forEach(btn => {
     document.querySelectorAll('.tab-panel').forEach(p => p.classList.toggle('active', p.id === 'tab-' + activeTab));
     setStreamsForTab(activeTab);
     if (activeTab === 'blackbox') loadSorties();
-    if (activeTab === 'media') loadMedia();
-    if (activeTab === 'leds') { loadLedFiles(); drawLedFace(); }
+    if (activeTab === 'media') { loadMedia(); loadDroidVoiceBoard(); }
+    if (activeTab === 'leds') { loadLedFiles(); drawLedFace(); fetchLedStatus(); }
   });
 });
 
@@ -1140,8 +1172,8 @@ async function restartCamera() {
 let rcArmed = false;
 const rcState = {
   vel_x: 0, vel_y: 0, yaw_rate: 0, gimbal_yaw: 0, gimbal_pitch: 0,
-  height: 0.34, pitch_angle: 0, roll_angle: 0, loco_profile: 1,
-  action_trigger: 0, target_state: 3, jump_height: 0.18, jump_distance: 0.0
+  height: 0.34, pitch_angle: 0, roll_angle: 0, loco_profile: 1, nav_flag: 0,
+  action_trigger: 0, jump_mode: 0, target_state: 3, jump_height: 0.18, jump_distance: 0.0
 };
 const keysDown = new Set();
 
@@ -1154,9 +1186,14 @@ function syncPostureButtons() {
     const b = document.getElementById('btn-gear-' + g);
     if (b) b.className = rcState.loco_profile === g ? 'btn good' : 'btn';
   }
+  for (const nf of [0, 1, 2]) {
+    const b = document.getElementById('btn-nav-' + nf);
+    if (b) b.className = rcState.nav_flag === nf ? 'btn good' : 'btn';
+  }
 }
 
 function setGear(g) { rcState.loco_profile = g; syncPostureButtons(); }
+function setNavFlag(nf) { rcState.nav_flag = nf; syncPostureButtons(); }
 function setCrouchHeight() {
   rcState.height = 0.11;
   document.getElementById('sl-height').value = '0.11';
@@ -1189,7 +1226,10 @@ async function triggerEStop() {
 }
 
 function setTargetState(st) { rcState.target_state = st; syncPostureButtons(); }
-function triggerJump() { rcState.action_trigger = 1; }
+function triggerJump(mode = 0) {
+  rcState.action_trigger = 1;
+  rcState.jump_mode = mode ? 1 : 0;
+}
 
 function bindStick(padId, knobId, onMove) {
   const pad = document.getElementById(padId), knob = document.getElementById(knobId);
@@ -1252,8 +1292,9 @@ setInterval(async () => {
   rcState.gimbal_yaw = Math.max(-1.0, Math.min(1.0, vy));
   if (Math.abs(gp) > 0.05) rcState.gimbal_pitch = Math.max(-0.7, Math.min(0.7, gp * 0.6));
 
+  const navNames = ['Off', 'OA', 'AutoJmp'];
   document.getElementById('rc-cmd-readout').textContent =
-    `${rcArmed ? 'ARMED' : 'DISARMED'} · Fwd=${rcState.vel_x.toFixed(2)} Yaw=${rcState.yaw_rate.toFixed(2)} H=${rcState.height.toFixed(2)}m Gear=${rcState.loco_profile} ${rcState.target_state===0?'SIT':'STAND'}`;
+    `${rcArmed ? 'ARMED' : 'DISARMED'} · Fwd=${rcState.vel_x.toFixed(2)} Yaw=${rcState.yaw_rate.toFixed(2)} H=${rcState.height.toFixed(2)}m Spd=${rcState.loco_profile} Nav=${navNames[rcState.nav_flag]||'Off'} ${rcState.target_state===0?'SIT':'STAND'}`;
 
   if (rcArmed) {
     try {
@@ -1262,6 +1303,7 @@ setInterval(async () => {
         body: JSON.stringify(rcState)
       });
       rcState.action_trigger = 0;
+      rcState.jump_mode = 0;
     } catch (e) {}
   }
 }, 80);
@@ -2157,6 +2199,118 @@ function ledDownloadCSV() {
   a.download = document.getElementById('led-save-name').value.trim() || 'led_custom.csv';
   a.click();
 }
+
+// ---- Star Wars Astromech Synth Soundboard ----
+let droidStylesLoaded = false;
+async function loadDroidVoiceBoard() {
+  if (droidStylesLoaded) return;
+  const el = document.getElementById('droid-voice-board');
+  if (!el) return;
+  try {
+    const d = await (await fetch('/api/droid-voice/styles')).json();
+    el.innerHTML = (d.styles || []).map(st =>
+      `<button class="btn" style="border-color:${st.color}66" onclick="playDroidVoice('${st.id}')"><span style="width:8px;height:8px;border-radius:50%;background:${st.color};display:inline-block"></span>${st.label}</button>`
+    ).join('');
+    droidStylesLoaded = true;
+  } catch (e) {
+    el.textContent = 'Failed to load droid voice styles';
+  }
+}
+
+async function playDroidVoice(style) {
+  const persona = document.getElementById('dv-persona').value;
+  const volume = +document.getElementById('dv-vol').value;
+  const outMode = document.getElementById('dv-out').value;
+  const st = document.getElementById('dv-status');
+  if (outMode === 'browser') {
+    st.textContent = `previewing ${persona}/${style}…`;
+    const url = `/api/droid-voice/wav?style=${encodeURIComponent(style)}&persona=${encodeURIComponent(persona)}&volume=${volume}&t=${Date.now()}`;
+    const audio = new Audio(url);
+    audio.play().catch(() => {});
+    st.textContent = `browser: ${persona}/${style}`;
+    return;
+  }
+  st.textContent = `playing ${persona}/${style}…`;
+  try {
+    const r = await fetch('/api/droid-voice/play', {
+      method: 'POST', headers: {'Content-Type':'application/json'},
+      body: JSON.stringify({ style, persona, volume })
+    });
+    if (r.ok) {
+      const d = await r.json();
+      st.textContent = `Beni: ${d.persona}/${d.style} (${d.duration_s}s · ${d.synth_ms}ms synth)`;
+    } else {
+      st.textContent = 'error: ' + await r.text();
+    }
+  } catch (e) {
+    st.textContent = 'error: ' + e;
+  }
+}
+
+// ---- Eye LED Auto Room-Light Dimming & Manual Brightness ----
+let ledAutoDim = false;
+let ledBrightTimer = null;
+
+function syncLedLightingUI(st) {
+  if (!st) return;
+  ledAutoDim = !!st.auto_dim;
+  const btn = document.getElementById('led-auto-dim');
+  if (btn) {
+    btn.textContent = ledAutoDim ? 'Auto Dim: ON' : 'Auto Dim: OFF';
+    btn.className = ledAutoDim ? 'btn good' : 'btn';
+  }
+  const eff = (st.effective_brightness != null) ? st.effective_brightness : (st.brightness ?? 1.0);
+  const sl = document.getElementById('led-bright');
+  const lbl = document.getElementById('led-bright-v');
+  if (sl && !ledBrightTimer) sl.value = String(Math.round(eff * 20) / 20);
+  if (lbl) lbl.textContent = Math.round(eff * 100) + '%';
+  const rb = document.getElementById('led-room-badge');
+  if (rb) {
+    if (st.room_luma != null) {
+      rb.textContent = `Room: ${st.room_luma} (${st.room_light}) → ${Math.round((st.auto_target_brightness||eff)*100)}%`;
+      rb.className = ledAutoDim ? 'badge live' : 'badge';
+    } else {
+      rb.textContent = ledAutoDim ? 'Room: sampling…' : 'Room: --';
+      rb.className = 'badge';
+    }
+  }
+}
+
+async function fetchLedStatus() {
+  try {
+    const st = await (await fetch('/api/leds/status')).json();
+    syncLedLightingUI(st);
+  } catch (_) {}
+}
+
+async function toggleLedAutoDim() {
+  const next = !ledAutoDim;
+  const r = await fetch('/api/leds/brightness', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({ auto_dim: next })
+  });
+  if (r.ok) syncLedLightingUI(await r.json());
+}
+
+function onLedBrightnessSlider(val) {
+  const b = +val;
+  document.getElementById('led-bright-v').textContent = Math.round(b * 100) + '%';
+  if (ledBrightTimer) clearTimeout(ledBrightTimer);
+  ledBrightTimer = setTimeout(async () => {
+    ledBrightTimer = null;
+    try {
+      const r = await fetch('/api/leds/brightness', {
+        method: 'POST', headers: {'Content-Type':'application/json'},
+        body: JSON.stringify({ brightness: b, auto_dim: false })
+      });
+      if (r.ok) syncLedLightingUI(await r.json());
+    } catch (_) {}
+  }, 80);
+}
+
+setInterval(() => {
+  if (activeTab === 'leds' && ledAutoDim && !standbyMode) fetchLedStatus();
+}, 3000);
 
 // Init
 setStreamsForTab('live');

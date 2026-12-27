@@ -52,8 +52,9 @@ type FrameHub struct {
 	rxCount uint64
 	fps     float64
 	kbps    float64
-	winT    time.Time
-	winF    int
+	winT        time.Time
+	lastUpdated time.Time
+	winF        int
 	winB    int
 	viewers int32
 }
@@ -68,6 +69,7 @@ func (h *FrameHub) Update(jpg []byte, seq, ptsNS uint64, w, hh, rawBytes int) {
 	now := time.Now()
 	h.mu.Lock()
 	h.jpeg = jpg
+	h.lastUpdated = now
 	h.seq = seq
 	h.ptsNS = ptsNS
 	h.width = w
@@ -95,6 +97,15 @@ func (h *FrameHub) Update(jpg []byte, seq, ptsNS uint64, w, hh, rawBytes int) {
 func (h *FrameHub) Snapshot() []byte {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	return h.jpeg
+}
+
+func (h *FrameHub) FreshSnapshot(maxAge time.Duration) []byte {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if len(h.jpeg) == 0 || time.Since(h.lastUpdated) > maxAge {
+		return nil
+	}
 	return h.jpeg
 }
 
@@ -1107,6 +1118,36 @@ func (e *LiveEngine) runOverlayAndTelemLoop() {
 			}
 		}
 	}
+}
+
+// SampleFrontJPEG returns a recent JPEG frame from the front camera for room-light
+// estimation. Fast path reuses a fresh MJPEG frame (<3s old); fallback grabs one
+// keyframe from the 10fps front SHM ring and decodes a single JPEG frame on demand.
+func (e *LiveEngine) SampleFrontJPEG() []byte {
+	if jpg := e.front.FreshSnapshot(3 * time.Second); len(jpg) > 0 {
+		return jpg
+	}
+	if lk := e.frontHevc.LastKey(); lk != nil && len(lk.NAL) > 16 {
+		if jpg := decodeSingleHevcKeyframeToJPEG(lk.NAL); len(jpg) > 0 {
+			return jpg
+		}
+	}
+	ring := tryOpenRing("/dev/shm/md_bus_v2__data_image_head__front__encoded")
+	if ring == nil {
+		return nil
+	}
+	defer ring.Close()
+	buf := make([]byte, 0, 256*1024)
+	startSeq, buf := seekLatestKeyframe(ring, ParseFrontH265, buf)
+	head := ring.HeadSeq()
+	if startSeq < head {
+		if p, ok := ring.ReadSeq(startSeq+1, buf); ok {
+			if fm, ok := ParseFrontH265(p); ok && len(fm.NAL) > 16 {
+				return decodeSingleHevcKeyframeToJPEG(fm.NAL)
+			}
+		}
+	}
+	return nil
 }
 
 func (e *LiveEngine) SnapshotState() map[string]any {
