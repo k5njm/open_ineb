@@ -176,6 +176,7 @@
     <span>Beni Studio</span>
   </div>
   <div class="pills">
+    <button id="btn-standby" class="btn warn" onclick="toggleStandby()">Standby (Low Power)</button>
     <span class="pill">State <b id="p-state">--</b></span>
     <span class="pill">Bat <b id="p-bat">--</b></span>
     <span class="pill">CPU <b id="p-cpu">--</b></span>
@@ -203,7 +204,15 @@
 
 <!-- ================= TAB 1: LIVE HUD ================= -->
 <section id="tab-live" class="tab-panel active">
+  <div id="standby-banner" style="display:none;margin-bottom:10px;padding:14px 16px;background:#1a1f2c;border:1px solid var(--warn);border-radius:8px;align-items:center;justify-content:space-between;gap:12px">
+    <div>
+      <b style="color:var(--warn)">Low-Power Standby Active</b>
+      <div style="font-size:12px;color:var(--muted);margin-top:3px">All live camera streams, ffmpeg H.265 decoding, stereo JPEG encoding, and 12.5 Hz SSE telemetry are paused (~0% CPU on Beni). Blackbox &amp; Media tabs remain usable.</div>
+    </div>
+    <button class="btn good" onclick="toggleStandby()">Resume Live</button>
+  </div>
   <div class="toolbar">
+    <button id="btn-live-toggle" class="btn good" onclick="toggleLiveStreams()">Live Streams: ON</button>
     <label><input type="checkbox" id="opt-horizon" checked /> IMU Attitude HUD</label>
     <label><input type="checkbox" id="opt-bbox" checked /> Target BBoxes</label>
     <label><input type="checkbox" id="opt-pose" checked /> Pose &amp; Gesture</label>
@@ -450,19 +459,52 @@ const HAND_EDGES = [[0,1],[1,2],[2,3],[3,4],[0,5],[5,6],[6,7],[7,8],[5,9],[9,10]
 
 let activeTab = 'live';
 let liveState = null;
+let standbyMode = false;
+let liveStreamsOn = true;
+let sseConn = null;
 
 // ---- Tab management & lazy MJPEG mounting (0% idle CPU when not watching!) ----
 function setStreamsForTab(tab) {
   const imgs = document.querySelectorAll('img[data-stream]');
   imgs.forEach(img => {
     const panel = img.closest('.tab-panel');
-    const shouldRun = panel && panel.id === 'tab-' + tab;
+    const allow = !standbyMode && (tab !== 'live' || liveStreamsOn);
+    const shouldRun = allow && panel && panel.id === 'tab-' + tab;
     if (shouldRun) {
       if (!img.getAttribute('src')) img.setAttribute('src', img.dataset.stream + '?t=' + Date.now());
     } else {
       if (img.getAttribute('src')) img.removeAttribute('src');
     }
   });
+}
+
+function toggleLiveStreams() {
+  if (standbyMode) { toggleStandby(); return; }
+  liveStreamsOn = !liveStreamsOn;
+  const b = document.getElementById('btn-live-toggle');
+  b.textContent = liveStreamsOn ? 'Live Streams: ON' : 'Live Streams: PAUSED';
+  b.className = liveStreamsOn ? 'btn good' : 'btn warn';
+  setStreamsForTab(activeTab);
+}
+
+function toggleStandby() {
+  standbyMode = !standbyMode;
+  const btn = document.getElementById('btn-standby');
+  const ban = document.getElementById('standby-banner');
+  if (standbyMode) {
+    if (rcArmed) triggerEStop();
+    if (sseConn) { sseConn.close(); sseConn = null; }
+    document.getElementById('conn-dot').className = 'dot';
+    btn.textContent = 'Resume Live';
+    btn.className = 'btn good';
+    ban.style.display = 'flex';
+  } else {
+    btn.textContent = 'Standby (Low Power)';
+    btn.className = 'btn warn';
+    ban.style.display = 'none';
+    startSSE();
+  }
+  setStreamsForTab(activeTab);
 }
 
 document.querySelectorAll('nav.tabs button').forEach(btn => {
@@ -478,10 +520,14 @@ document.querySelectorAll('nav.tabs button').forEach(btn => {
 
 // ---- SSE Live Telemetry & HUD Renderer ----
 function startSSE() {
+  if (sseConn) { sseConn.close(); sseConn = null; }
+  if (standbyMode) return;
   const es = new EventSource('/api/events');
+  sseConn = es;
   es.onopen = () => document.getElementById('conn-dot').className = 'dot ok';
   es.onerror = () => document.getElementById('conn-dot').className = 'dot';
   es.onmessage = (ev) => {
+    if (standbyMode) return;
     liveState = JSON.parse(ev.data);
     updateTopBar(liveState);
     if (activeTab === 'live') renderHudOn('hud-live', liveState);

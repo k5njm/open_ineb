@@ -173,6 +173,7 @@ type LiveEngine struct {
 	internalGB [2]float64
 	updatedAt  map[string]int64
 	ringsOK    map[string]bool
+	sseClients int32
 
 	stopCh chan struct{}
 }
@@ -605,6 +606,16 @@ func (e *LiveEngine) runOverlayAndTelemLoop() {
 		case <-e.stopCh:
 			return
 		case now := <-tick.C:
+			// Low-power standby: when no SSE clients and no video viewers are connected,
+			// skip high-rate SHM polling (still refresh slow telemetry once per 5s).
+			hasClients := atomic.LoadInt32(&e.sseClients) > 0 ||
+				atomic.LoadInt32(&e.front.viewers) > 0 ||
+				atomic.LoadInt32(&e.left.viewers) > 0 ||
+				atomic.LoadInt32(&e.right.viewers) > 0 ||
+				atomic.LoadInt32(&e.depth.viewers) > 0
+			if !hasClients && now.Sub(lastSlow) < 5*time.Second {
+				continue
+			}
 			nowMs := now.UnixMilli()
 			// Re-try opening any missing rings once every 2s
 			slow := now.Sub(lastSlow) >= time.Second
@@ -783,6 +794,9 @@ func (e *LiveEngine) ServeSSE(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
+
+	atomic.AddInt32(&e.sseClients, 1)
+	defer atomic.AddInt32(&e.sseClients, -1)
 
 	tick := time.NewTicker(80 * time.Millisecond) // ~12.5 Hz smooth HUD updates
 	defer tick.Stop()
