@@ -841,21 +841,25 @@ function applyRobotPose({ height = 16, roll = 0, gimbal_pitch = 0, gimbal_yaw = 
     // Official Open-Beni URDF rig (base_z in 0.084m .. 0.166m, neutral height=16 -> 0.126m)
     // Hardware-verified against live video:
     //  - roll > 0 leans to Beni's LEFT (viewer's RIGHT) -> URDF rotation.x < 0
-    //  - Beni has a 1-DOF gimbal (head_yaw_joint only, no head pitch motor); bit 3 (pitch) is
-    //    balance-damped body pitch (~+/-6 deg max on real hardware).
+    //  - Lateral weight shift baseY = -dropAvg * sin(rollRad) keeps wheels planted on the
+    //    floor with zero sideways sliding while Beni shifts his torso over the bent leg!
+    //  - Beni has a 1-DOF gimbal (head_yaw_joint only); bit 3 is heavily damped body pitch.
     const baseZ = 0.084 + (Math.max(0, Math.min(31, height)) / 31.0) * 0.082 + jump_h;
-    const rollRad = -roll * 0.42;
-    const bodyPitchRad = -gimbal_pitch * 0.14;
+    const rollRad = -roll * 0.30;
+    const bodyPitchRad = -gimbal_pitch * 0.05;
+    const dropAvg = Math.max(0.044, (baseZ - jump_h) - URDF_WHEEL_R);
+    const baseY = -dropAvg * Math.sin(rollRad);
+
     urdfRig.root.position.set(posX, 0, posZ);
     urdfRig.root.rotation.y = -heading;
 
-    urdfRig.base.position.set(0, 0, baseZ);
+    urdfRig.base.position.set(0, baseY, baseZ);
     urdfRig.base.rotation.set(rollRad, bodyPitchRad, 0, 'XYZ');
 
-    // Differential 2-link leg IK so both wheels stay planted on the counter during roll!
+    // Differential 2-link leg IK so both wheels stay planted at ground Z = URDF_WHEEL_R
     const halfTrack = 0.080;
-    const dropL = (baseZ - jump_h) + halfTrack * Math.sin(rollRad) - URDF_WHEEL_R;
-    const dropR = (baseZ - jump_h) - halfTrack * Math.sin(rollRad) - URDF_WHEEL_R;
+    const dropL = ((baseZ - jump_h) + halfTrack * Math.sin(rollRad) - URDF_WHEEL_R) / Math.cos(rollRad);
+    const dropR = ((baseZ - jump_h) - halfTrack * Math.sin(rollRad) - URDF_WHEEL_R) / Math.cos(rollRad);
     const ikL = solveLegIK(dropL);
     const ikR = solveLegIK(dropR);
     urdfRig.L1.rotation.y = -ikL.q1;
@@ -865,8 +869,8 @@ function applyRobotPose({ height = 16, roll = 0, gimbal_pitch = 0, gimbal_yaw = 
     urdfRig.R2.rotation.y = -ikR.q2;
     urdfRig.RW.rotation.y = -wheelAngleR;
 
-    // 1-DOF head gimbal yaw (around URDF +Z); keep headPitch neutral (no pitch motor on LZ110)
-    urdfRig.headYaw.rotation.z = -gimbal_yaw * 1.10;
+    // 1-DOF head gimbal yaw (subtle, matching live video); headPitch stays 0
+    urdfRig.headYaw.rotation.z = -gimbal_yaw * 0.28;
     urdfRig.headPitch.rotation.y = 0;
   } else {
     // Procedural fallback rig
