@@ -839,14 +839,18 @@ function applyRobotPose({ height = 16, roll = 0, gimbal_pitch = 0, gimbal_yaw = 
 
   if (useUrdfRig) {
     // Official Open-Beni URDF rig (base_z in 0.084m .. 0.166m, neutral height=16 -> 0.126m)
-    // Hardware-verified sign: roll > 0 leans to Beni's LEFT (viewer's RIGHT) -> URDF rotation.x < 0
+    // Hardware-verified against live video:
+    //  - roll > 0 leans to Beni's LEFT (viewer's RIGHT) -> URDF rotation.x < 0
+    //  - Beni has a 1-DOF gimbal (head_yaw_joint only, no head pitch motor); bit 3 (pitch) is
+    //    balance-damped body pitch (~+/-6 deg max on real hardware).
     const baseZ = 0.084 + (Math.max(0, Math.min(31, height)) / 31.0) * 0.082 + jump_h;
     const rollRad = -roll * 0.42;
+    const bodyPitchRad = -gimbal_pitch * 0.14;
     urdfRig.root.position.set(posX, 0, posZ);
     urdfRig.root.rotation.y = -heading;
 
     urdfRig.base.position.set(0, 0, baseZ);
-    urdfRig.base.rotation.set(rollRad, 0, 0, 'XYZ');
+    urdfRig.base.rotation.set(rollRad, bodyPitchRad, 0, 'XYZ');
 
     // Differential 2-link leg IK so both wheels stay planted on the counter during roll!
     const halfTrack = 0.080;
@@ -861,18 +865,18 @@ function applyRobotPose({ height = 16, roll = 0, gimbal_pitch = 0, gimbal_yaw = 
     urdfRig.R2.rotation.y = -ikR.q2;
     urdfRig.RW.rotation.y = -wheelAngleR;
 
-    // Head gimbal yaw (around URDF +Z) & pitch (around URDF +Y)
-    urdfRig.headYaw.rotation.z = -gimbal_yaw * 1.35;
-    urdfRig.headPitch.rotation.y = -gimbal_pitch * 0.72;
+    // 1-DOF head gimbal yaw (around URDF +Z); keep headPitch neutral (no pitch motor on LZ110)
+    urdfRig.headYaw.rotation.z = -gimbal_yaw * 1.10;
+    urdfRig.headPitch.rotation.y = 0;
   } else {
     // Procedural fallback rig
     const torsoY = 0.105 + (Math.max(0, Math.min(31, height)) / 31.0) * 0.135 + jump_h;
     beniRoot.position.set(posX, 0, posZ);
     beniRoot.rotation.y = -heading;
     torsoGroup.position.set(0, torsoY, 0);
-    torsoGroup.rotation.z = roll * 0.65;
-    gimbalYawGroup.rotation.y = -gimbal_yaw * 1.35;
-    gimbalPitchGroup.rotation.x = -gimbal_pitch * 0.75;
+    torsoGroup.rotation.set(-gimbal_pitch * 0.14, 0, roll * 0.65);
+    gimbalYawGroup.rotation.y = -gimbal_yaw * 1.10;
+    gimbalPitchGroup.rotation.x = 0;
 
     const hipL = new THREE.Vector3( 0.068, -0.012, 0).applyEuler(torsoGroup.rotation).add(torsoGroup.position);
     const hipR = new THREE.Vector3(-0.068, -0.012, 0).applyEuler(torsoGroup.rotation).add(torsoGroup.position);

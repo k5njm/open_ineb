@@ -36,10 +36,14 @@ import mba_tool  # noqa: E402
 SIM_DIR = Path(__file__).resolve().parent
 INDEX_HTML = SIM_DIR / "index.html"
 
-# Hardware-calibrated yaw dynamics (measured from live Beni LZ110 video):
-# body_yaw_rate=1.0 -> ~4.6 rad/s steady-state (~264 deg/s) with ~0.48s actuator ramp lag
+# Hardware-calibrated yaw dynamics (fitted against live Beni LZ110 video waypoints):
+# Ideal mode uses symmetric YAW_RATE_RAD_PER_UNIT; realistic mode models stiction deadband,
+# actuator ramp lag, and the observed left/right turn gain asymmetry.
 YAW_RATE_RAD_PER_UNIT = 4.6
-YAW_LAG_TAU_S = 0.48
+YAW_DEADBAND = 0.12
+YAW_GAIN_RIGHT = 6.0
+YAW_GAIN_LEFT = 9.8
+YAW_LAG_TAU_S = 0.18
 
 
 def analyze_motion(m: mba_tool.MbaMotion) -> dict[str, Any]:
@@ -69,9 +73,17 @@ def analyze_motion(m: mba_tool.MbaMotion) -> dict[str, Any]:
     alpha = dt / (YAW_LAG_TAU_S + dt)
 
     for i in range(fc):
-        cmd_w = float(byaw[i]) * YAW_RATE_RAD_PER_UNIT if i < len(byaw) else 0.0
-        h_ideal += cmd_w * dt
-        w_actual += alpha * (cmd_w - w_actual)
+        u = float(byaw[i]) if i < len(byaw) else 0.0
+        cmd_ideal = u * YAW_RATE_RAD_PER_UNIT
+        h_ideal += cmd_ideal * dt
+
+        if abs(u) <= YAW_DEADBAND:
+            cmd_real = 0.0
+        else:
+            s = 1.0 if u > 0.0 else -1.0
+            mag = abs(u) - YAW_DEADBAND
+            cmd_real = s * mag * (YAW_GAIN_RIGHT if s > 0.0 else YAW_GAIN_LEFT)
+        w_actual += alpha * (cmd_real - w_actual)
         h_lag += w_actual * dt
         heading_ideal_deg.append(round(math.degrees(h_ideal), 2))
         heading_lag_deg.append(round(math.degrees(h_lag), 2))
