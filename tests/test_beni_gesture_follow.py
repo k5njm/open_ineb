@@ -62,6 +62,23 @@ def test_x_arms_clear_chest_cross():
     assert 0.38 < res.cross_y < 0.52
 
 
+def test_x_arms_real_folded_forearms_stacked_in_y():
+    # Exact live COCO-17 capture of crossed/folded arms where one forearm rests just above the other
+    pose = _make_pose(
+        ls=(0.55, 0.30, 0.99),
+        rs=(0.46, 0.28, 0.99),
+        le=(0.56, 0.33, 0.96),
+        re=(0.45, 0.29, 0.98),
+        lw=(0.49, 0.31, 0.94),
+        rw=(0.52, 0.29, 0.96),
+        lh=(0.54, 0.46, 0.90),
+        rh=(0.47, 0.45, 0.90),
+    )
+    res = mod.detect_x_arms(pose)
+    assert res.matched, res
+    assert res.reason == "x_arms"
+
+
 def test_x_arms_far_distance_scale_invariance():
     # Person ~4.5m away: shoulder span only ~0.06 of frame width
     pose = _make_pose(
