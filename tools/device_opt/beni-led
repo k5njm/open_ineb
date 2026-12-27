@@ -175,6 +175,70 @@ def cmd_scale_csv(src: Path, dst: Path, factor: float) -> None:
     print(f"Scaled {len(out_lines)} frames from {src} -> {dst} (factor={factor:.2f})")
 
 
+def generate_dizzy_frames(
+    num_frames: int = 240,
+    frame_ms: int = 20,
+    brightness: float = 1.0,
+) -> list[list[int]]:
+    """Generate a seamless dizzy counter-rotating RGB 3-pixel diagonal spinner.
+
+    Starting geometry (looking at Beni from the front):
+      G -       ([6]=G, [5]=-)
+     - R -      ([2]=-, [3]=R, [4]=-)
+      - B       ([1]=-, [0]=B)
+    Left eye (0..6) rotates clockwise; right eye (7..13) rotates counter-clockwise
+    with smooth sub-step angular blending and a slight dizzy speed wobble.
+    """
+    ring = [6, 5, 4, 0, 1, 2]  # CW outer ring offsets (0..6 and +7 for 7..13)
+    c_green = scale_color(0x00E82000, brightness)
+    c_red = scale_color(0xF0100000, brightness)
+    c_blue = scale_color(0x0038FF00, brightness)
+
+    def add_rgbw(a: int, b: int) -> int:
+        r = min(255, ((a >> 24) & 0xFF) + ((b >> 24) & 0xFF))
+        g = min(255, ((a >> 16) & 0xFF) + ((b >> 16) & 0xFF))
+        bl = min(255, ((a >> 8) & 0xFF) + ((b >> 8) & 0xFF))
+        w = min(255, (a & 0xFF) + (b & 0xFF))
+        return (r << 24) | (g << 16) | (bl << 8) | w
+
+    def render_eye(pos: float, red_lvl: float, direction: int) -> list[int]:
+        eye = [0] * 7
+        eye[3] = scale_color(c_red, red_lvl)
+        for base_pos, col in ((pos, c_green), (pos + 3.0, c_blue)):
+            p = base_pos % 6.0
+            i0 = int(math.floor(p)) % 6
+            frac = p - math.floor(p)
+            i1 = (i0 + 1) % 6
+            # Crisp bar with smooth crossfade + subtle motion-blur tail
+            w0 = math.cos(frac * math.pi * 0.5) ** 1.3
+            w1 = math.sin(frac * math.pi * 0.5) ** 1.3
+            eye[ring[i0]] = add_rgbw(eye[ring[i0]], scale_color(col, w0))
+            eye[ring[i1]] = add_rgbw(eye[ring[i1]], scale_color(col, w1))
+            trail = (i0 - direction) % 6
+            eye[ring[trail]] = add_rgbw(eye[ring[trail]], scale_color(col, 0.14 * w0))
+        return eye
+
+    # 8 full revolutions over num_frames with a subtle 2-cycle dizzy speed wobble
+    revs = 8.0
+    frames: list[list[int]] = []
+    for k in range(num_frames):
+        u = k / float(num_frames)
+        wobble = 0.22 * math.sin(2.0 * math.pi * 2.0 * u)
+        angle_steps = 6.0 * (revs * u + wobble / (2.0 * math.pi))
+        red_lvl = 0.78 + 0.22 * math.sin(2.0 * math.pi * 4.0 * u)
+        left_eye = render_eye(angle_steps, red_lvl, +1)
+        right_eye = render_eye(-angle_steps, red_lvl, -1)
+        frames.append(left_eye + right_eye)
+    return frames
+
+
+def cmd_write_dizzy_csv(dst: Path, num_frames: int = 240, frame_ms: int = 20, brightness: float = 1.0) -> None:
+    frames = generate_dizzy_frames(num_frames=num_frames, frame_ms=frame_ms, brightness=brightness)
+    lines = [f"{frame_ms}," + ",".join(f"{px:08X}" for px in fr) for fr in frames]
+    dst.write_text("\n".join(lines) + "\n")
+    print(f"Wrote {len(lines)} frames ({len(lines) * frame_ms / 1000.0:.2f}s loop) -> {dst}")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Control Beni's 14 SK6812 RGBW eye LEDs.")
     ap.add_argument(
@@ -224,6 +288,10 @@ def main() -> int:
     p_sc.add_argument("dst", type=Path)
     p_sc.add_argument("factor", type=float, help="Brightness scale (0.0..1.0)")
 
+    p_dz = sub.add_parser("dizzy-csv", help="Generate dizzy counter-rotating RGB boot animation CSV")
+    p_dz.add_argument("dst", type=Path)
+    p_dz.add_argument("--frames", type=int, default=240, help="Frame count at 20ms/frame (default 240 = 4.8s loop)")
+
     p_eff = sub.add_parser("effect", help="Control md_sys native CSV effect engine (/cmd/led/effect_ctrl)")
     p_eff.add_argument("action", choices=("play", "stop", "pause", "resume"))
     p_eff.add_argument("path", nargs="?", default="/md/etc/led_daily.csv")
@@ -236,6 +304,9 @@ def main() -> int:
         return 0
     if args.cmd == "scale":
         cmd_scale_csv(args.src, args.dst, args.factor)
+        return 0
+    if args.cmd == "dizzy-csv":
+        cmd_write_dizzy_csv(args.dst, num_frames=args.frames, frame_ms=20, brightness=br)
         return 0
 
     if args.cmd == "effect":
