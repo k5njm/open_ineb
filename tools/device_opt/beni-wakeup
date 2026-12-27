@@ -124,16 +124,32 @@ def is_daemon_running(name: str) -> bool:
     return False
 
 
+def read_shm_seq(path: str) -> int:
+    try:
+        with open(path, "rb") as f:
+            raw = f.read(8)
+        if len(raw) == 8:
+            return struct.unpack_from("<Q", raw, 0)[0]
+    except OSError:
+        pass
+    return 0
+
+
 def check_safety(min_soc: int = 15, wait_s: float = 0.0) -> tuple[bool, str]:
     deadline = time.monotonic() + max(0.0, wait_s)
     required = ("md_sys", "md_control", "md_function_v2")
     while True:
         missing = [p for p in required if not is_daemon_running(p)]
-        if not missing:
+        # Also wait until md_function_v2 has finished loading all ONNX/MNN models and its
+        # 50 Hz /cmd/control/ctrl_cmd loop is actively ticking (seq >= 35, ~0.7 s online).
+        ctrl_seq = read_shm_seq("/dev/shm/md_bus_v2__cmd_control_ctrl__cmd")
+        if not missing and ctrl_seq >= 35:
             break
         if time.monotonic() >= deadline:
-            return False, f"required daemon(s) not running: {', '.join(missing)}"
-        time.sleep(0.5)
+            if missing:
+                return False, f"required daemon(s) not running: {', '.join(missing)}"
+            return False, f"md_function_v2 control loop not ready yet (ctrl_cmd seq={ctrl_seq})"
+        time.sleep(0.25)
 
     soc_bin = Path("/blackbox/opt/bin/beni-soc")
     if soc_bin.exists():
@@ -225,7 +241,7 @@ def main() -> int:
     ap.add_argument("--no-audio", action="store_true", help="Run silently without droid voice SFX")
     ap.add_argument("--volume", type=float, default=0.65, help="SFX volume 0.0..1.0 (default 0.65)")
     ap.add_argument("--min-soc", type=int, default=15, help="Minimum battery SOC%% to allow stand-up (default 15)")
-    ap.add_argument("--wait", type=float, default=15.0, help="Seconds to wait for required daemons on boot (default 15)")
+    ap.add_argument("--wait", type=float, default=25.0, help="Seconds to wait for control loop readiness on boot (default 25)")
     ap.add_argument("--force", action="store_true", help="Bypass minimum SOC safety gate")
     ap.add_argument("--dry-run", action="store_true", help="Check safety gates and exit without moving")
     args = ap.parse_args()
@@ -249,18 +265,20 @@ def main() -> int:
     pub = RcPublisher()
     try:
         # 1. Play warm wake-up chime + clean lock-edge -> Stand transition
+        # Full cold-boot stand-up (MotorReset -> PreStandCheck -> JointPosCtrl -> NetControl -> reset_verify)
+        # takes ~3.53 s; hold 4.0 s at neutral so Beni is fully upright before stretching.
         fire_sfx("wakeup", 1.0)
         run_segment(pub, 0.14, lambda _u: (16.0, 0.0, 1))
-        run_segment(pub, 2.40, lambda _u: (16.0, 0.0, 0))
+        run_segment(pub, 4.00, lambda _u: (16.0, 0.0, 0))
 
         if not args.stand_only:
             # 2. Big tall morning stretch (ch5: 16 -> 31) + cozy stretch sound
             fire_sfx("stretch", 0.90)
             run_segment(pub, 1.00, lambda u: (16.0 + 15.0 * smoothstep(u), 0.0, 0))
-            run_segment(pub, 0.35, lambda _u: (31.0, 0.0, 0))
+            run_segment(pub, 0.40, lambda _u: (31.0, 0.0, 0))
 
             # 3. Lean/stretch to the left while tall
-            max_roll = 0.22
+            max_roll = 0.28
             run_segment(pub, 0.55, lambda u: (30.0, -max_roll * smoothstep(u), 0))
             run_segment(pub, 0.45, lambda _u: (30.0, -max_roll, 0))
             run_segment(pub, 0.45, lambda u: (30.0, -max_roll * (1.0 - smoothstep(u)), 0))
