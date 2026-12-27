@@ -32,10 +32,11 @@ VOICE_BIN = Path("/blackbox/opt/bin/beni-droid-voice")
 LED_BIN = Path("/blackbox/opt/bin/beni-led")
 AUDIO_PLAYER = Path("/md/bin/test_audio_file_player")
 
-TAP_WINDOW_S = 1.45  # PMU emits short clicks at ~0.85-1.15s min cadence
+TAP_WINDOW_S = 2.10  # Comfortable window above PMU's ~0.85-1.25s click debounce
 POLL_S = 0.04
 # Warm C-major ascending pips: C5 -> E5 -> G5 -> C6
 TAP_FREQS_HZ = (523.25, 659.25, 783.99, 1046.50)
+TAP_COLORS = ("warm", "cyan", "green", "amber")
 TAP_WAV_DIR = Path("/tmp")
 
 
@@ -92,58 +93,68 @@ def build_md_env() -> dict[str, str]:
     return env
 
 
-def ensure_tap_wavs() -> list[Path]:
-    """Pre-generate 4 short ascending musical pips (C5, E5, G5, C6) at 48kHz stereo S16_LE.
+def ensure_tap_audio() -> tuple[list[Path], list[Path]]:
+    """Pre-generate 4 short ascending musical pips (C5, E5, G5, C6) for zero-latency tap feedback.
 
-    48kHz stereo S16_LE works natively in both md_audio (test_audio_file_player) and
-    direct ALSA playback on AW88166 (plughw:1,1) during Desk Mode.
+    Generates both:
+      - 48kHz stereo S16_LE WAVs (/tmp/beni_tap_N.wav) for md_audio (test_audio_file_player)
+      - 48kHz stereo S32_LE raw PCM (/tmp/beni_tap_N.s32) with 90ms AW88166 PA lock lead-in
+        for direct hw:1,1 ALSA playback during Desk Mode (AW88166 PLL requires S32_LE!).
     """
     sr = 48000
-    dur_s = 0.095
-    n_samples = int(sr * dur_s)
+    body_n = int(sr * 0.11)
+    lead_n = int(sr * 0.09)
+    tail_n = int(sr * 0.03)
     attack = int(sr * 0.008)
-    paths: list[Path] = []
+    wavs: list[Path] = []
+    s32s: list[Path] = []
     for idx, freq in enumerate(TAP_FREQS_HZ, start=1):
-        out = TAP_WAV_DIR / f"beni_tap_{idx}.wav"
-        paths.append(out)
-        if out.exists() and out.stat().st_size > 16000:
+        wav_path = TAP_WAV_DIR / f"beni_tap_{idx}.wav"
+        s32_path = TAP_WAV_DIR / f"beni_tap_{idx}.s32"
+        wavs.append(wav_path)
+        s32s.append(s32_path)
+        if wav_path.exists() and wav_path.stat().st_size > 16000 and s32_path.exists() and s32_path.stat().st_size > 60000:
             continue
-        pcm = bytearray(n_samples * 4)
-        for i in range(n_samples):
+        pcm16 = bytearray(body_n * 4)
+        pcm32 = bytearray((lead_n + body_n + tail_n) * 8)
+        for i in range(body_n):
             t = i / float(sr)
-            env = (i / float(attack)) if i < attack else math.exp(-5.0 * (i - attack) / float(max(1, n_samples - attack)))
+            env = (i / float(attack)) if i < attack else math.exp(-5.0 * (i - attack) / float(max(1, body_n - attack)))
             # Warm fundamental + gentle 2nd harmonic (no harsh square click)
             sig = 0.80 * math.sin(2.0 * math.pi * freq * t) + 0.20 * math.sin(2.0 * math.pi * (2.0 * freq) * t)
-            val = max(-32767, min(32767, int(sig * env * 0.48 * 32767.0)))
-            struct.pack_into("<hh", pcm, i * 4, val, val)
-        tmp = out.with_suffix(".wav.tmp")
-        with wave.open(str(tmp), "wb") as wf:
+            amp = sig * env * 0.50
+            v16 = max(-32767, min(32767, int(amp * 32767.0)))
+            v32 = max(-2147483647, min(2147483647, int(amp * 2147483647.0)))
+            struct.pack_into("<hh", pcm16, i * 4, v16, v16)
+            struct.pack_into("<ii", pcm32, (lead_n + i) * 8, v32, v32)
+        tmp_w = wav_path.with_suffix(".wav.tmp")
+        with wave.open(str(tmp_w), "wb") as wf:
             wf.setnchannels(2)
             wf.setsampwidth(2)
             wf.setframerate(sr)
-            wf.writeframes(bytes(pcm))
-        tmp.replace(out)
-    return paths
+            wf.writeframes(bytes(pcm16))
+        tmp_w.replace(wav_path)
+        tmp_s = s32_path.with_suffix(".s32.tmp")
+        tmp_s.write_bytes(bytes(pcm32))
+        tmp_s.replace(s32_path)
+    return wavs, s32s
 
 
-def play_tap_beep(tap_num: int, wavs: list[Path]) -> None:
-    """Play an immediate ascending beep on each registered button tap (works in Full & Desk Mode)."""
-    if not wavs:
-        return
-    wav = wavs[min(max(tap_num, 1), len(wavs)) - 1]
-    if not wav.exists():
-        return
+def play_tap_beep(tap_num: int, wavs: list[Path], s32s: list[Path]) -> None:
+    """Play an immediate ascending beep + brief eye flash on each registered button tap."""
+    idx = min(max(tap_num, 1), len(TAP_FREQS_HZ)) - 1
+    flash_eyes(TAP_COLORS[idx], 0.28)
     try:
-        if is_proc_running("md_audio") and AUDIO_PLAYER.exists():
+        if is_proc_running("md_audio") and AUDIO_PLAYER.exists() and wavs[idx].exists():
             subprocess.Popen(
-                [str(AUDIO_PLAYER), "play", "-p", str(wav)],
+                [str(AUDIO_PLAYER), "play", "-p", str(wavs[idx])],
                 env=build_md_env(),
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
-        else:
+        elif s32s[idx].exists():
             subprocess.Popen(
-                ["aplay", "-q", "-D", "plughw:1,1", str(wav)],
+                ["aplay", "-q", "-D", "hw:1,1", "-t", "raw", "-f", "S32_LE", "-r", "48000", "-c", "2", str(s32s[idx])],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
@@ -248,7 +259,7 @@ def main() -> int:
     signal.signal(signal.SIGTERM, _stop)
     signal.signal(signal.SIGINT, _stop)
 
-    tap_wavs = ensure_tap_wavs()
+    tap_wavs, tap_s32s = ensure_tap_audio()
 
     # Wait for md_sys to create the key_event SHM ring
     log("Waiting for /dev/shm/md_bus_v2__data_key_event ...")
@@ -286,7 +297,7 @@ def main() -> int:
                         last_pmu_ts = pmu_ts
                         tap_count += 1
                         last_tap_mono = now
-                        play_tap_beep(tap_count, tap_wavs)
+                        play_tap_beep(tap_count, tap_wavs, tap_s32s)
                         log(f"Power button tap #{tap_count} (seq={s}, pmu_ts={pmu_ts})")
                 last_seq = seq
 
