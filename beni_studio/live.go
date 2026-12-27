@@ -197,7 +197,9 @@ type LiveEngine struct {
 	sseClients  int32
 	ringGen     int64
 
-	stopCh chan struct{}
+	stopCh   chan struct{}
+	stopOnce sync.Once
+	wg       sync.WaitGroup
 }
 
 func NewLiveEngine(stereoFPS, depthFPS, overlayHz int) *LiveEngine {
@@ -223,17 +225,32 @@ func NewLiveEngine(stereoFPS, depthFPS, overlayHz int) *LiveEngine {
 }
 
 func (e *LiveEngine) Start() {
-	go e.runFrontLoop()
-	go e.runStereoLoop("left", "/dev/shm/md_bus_v2__data_percept_image__l", e.left)
-	go e.runStereoLoop("right", "/dev/shm/md_bus_v2__data_percept_image__r", e.right)
-	go e.runDepthLoop()
-	go e.runOverlayAndTelemLoop()
+	e.wg.Add(5)
+	go func() { defer e.wg.Done(); e.runFrontLoop() }()
+	go func() { defer e.wg.Done(); e.runStereoLoop("left", "/dev/shm/md_bus_v2__data_percept_image__l", e.left) }()
+	go func() { defer e.wg.Done(); e.runStereoLoop("right", "/dev/shm/md_bus_v2__data_percept_image__r", e.right) }()
+	go func() { defer e.wg.Done(); e.runDepthLoop() }()
+	go func() { defer e.wg.Done(); e.runOverlayAndTelemLoop() }()
 }
 
 func (e *LiveEngine) Stop() {
-	close(e.stopCh)
-	if e.mem != nil {
-		e.mem.Close()
+	e.stopOnce.Do(func() {
+		close(e.stopCh)
+		e.wg.Wait()
+		if e.mem != nil {
+			e.mem.Close()
+		}
+	})
+}
+
+func (e *LiveEngine) sleep(d time.Duration) bool {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-e.stopCh:
+		return false
+	case <-timer.C:
+		return true
 	}
 }
 
@@ -311,13 +328,14 @@ func seekLatestKeyframe(ring *ShmRing, parseFn func([]byte) (*FrontH265Meta, boo
 // mjpegTranscoder runs a single-threaded low-latency /md/bin/ffmpeg HEVC->MJPEG subprocess
 // on demand ONLY when MJPEG viewers are connected. WebCodecs WS viewers never spawn ffmpeg.
 type mjpegTranscoder struct {
-	hub     *FrameHub
-	cmd     *exec.Cmd
-	stdin   io.WriteCloser
-	feedCh  chan *HevcPacket
-	done    chan struct{}
-	stopCh  chan struct{}
-	stopOne sync.Once
+	hub        *FrameHub
+	cmd        *exec.Cmd
+	stdin      io.WriteCloser
+	feedCh     chan *HevcPacket
+	done       chan struct{}
+	writerDone chan struct{}
+	stopCh     chan struct{}
+	stopOne    sync.Once
 
 	metaMu  sync.Mutex
 	curSeq  uint64
@@ -345,6 +363,10 @@ func startMjpegTranscoder(hub *FrameHub, initialKey *HevcPacket) (*mjpegTranscod
 		"-an", "-f", "image2pipe", "-vcodec", "mjpeg", "-q:v", "6", "pipe:1",
 	)
 	cmd.Env = append(cmd.Environ(), "LD_LIBRARY_PATH=/md/lib:/usr/hobot/lib")
+	return startMjpegTranscoderCmd(hub, cmd, initialKey)
+}
+
+func startMjpegTranscoderCmd(hub *FrameHub, cmd *exec.Cmd, initialKey *HevcPacket) (*mjpegTranscoder, error) {
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, err
@@ -360,15 +382,16 @@ func startMjpegTranscoder(hub *FrameHub, initialKey *HevcPacket) (*mjpegTranscod
 	}
 
 	t := &mjpegTranscoder{
-		hub:     hub,
-		cmd:     cmd,
-		stdin:   stdin,
-		feedCh:  make(chan *HevcPacket, 3),
-		done:    make(chan struct{}),
-		stopCh:  make(chan struct{}),
-		curW:    960,
-		curH:    720,
-		needKey: true,
+		hub:        hub,
+		cmd:        cmd,
+		stdin:      stdin,
+		feedCh:     make(chan *HevcPacket, 3),
+		done:       make(chan struct{}),
+		writerDone: make(chan struct{}),
+		stopCh:     make(chan struct{}),
+		curW:       960,
+		curH:       720,
+		needKey:    true,
 	}
 
 	// Stdout JPEG parser
@@ -409,8 +432,10 @@ func startMjpegTranscoder(hub *FrameHub, initialKey *HevcPacket) (*mjpegTranscod
 		}
 	}()
 
-	// Non-blocking stdin writer so slow MJPEG transcode never stalls WebCodecs WS fanout
+	// Non-blocking stdin writer (sole owner of t.stdin) so slow MJPEG transcode never stalls WebCodecs WS fanout
 	go func() {
+		defer close(t.writerDone)
+		defer func() { _ = t.stdin.Close() }()
 		for {
 			select {
 			case <-t.stopCh:
@@ -422,7 +447,7 @@ func startMjpegTranscoder(hub *FrameHub, initialKey *HevcPacket) (*mjpegTranscod
 				t.curSeq, t.curPts, t.curW, t.curH, t.curRaw = pkt.Seq, pkt.PtsUS*1000, pkt.W, pkt.H, len(pkt.NAL)
 				t.metaMu.Unlock()
 				if _, err := t.stdin.Write(pkt.NAL); err != nil {
-					t.Stop()
+					go t.Stop()
 					return
 				}
 			}
@@ -501,12 +526,12 @@ func (t *mjpegTranscoder) Stop() {
 	}
 	t.stopOne.Do(func() {
 		close(t.stopCh)
-		_ = t.stdin.Close()
 		if t.cmd.Process != nil {
 			_ = t.cmd.Process.Kill()
 		}
-		_ = t.cmd.Wait()
 		<-t.done
+		<-t.writerDone
+		_ = t.cmd.Wait()
 	})
 }
 
@@ -613,7 +638,9 @@ func (e *LiveEngine) runFrontLoop() {
 				activeSrc = ""
 				e.setFrontSource("idle")
 			}
-			time.Sleep(120 * time.Millisecond)
+			if !e.sleep(120 * time.Millisecond) {
+				return
+			}
 			continue
 		}
 
@@ -668,7 +695,9 @@ func (e *LiveEngine) runFrontLoop() {
 			parseFn = ParseFrontH265
 		}
 		if ring == nil {
-			time.Sleep(200 * time.Millisecond)
+			if !e.sleep(200 * time.Millisecond) {
+				return
+			}
 			continue
 		}
 
@@ -757,6 +786,11 @@ func (e *LiveEngine) runFrontLoop() {
 
 func (e *LiveEngine) runStereoLoop(name, ringPath string, hub *FrameHub) {
 	var ring *ShmRing
+	defer func() {
+		if ring != nil {
+			ring.Close()
+		}
+	}()
 	var myGen int64
 	metaBuf := make([]byte, 0, 1024)
 	pixBuf := make([]byte, 0, 640*480)
@@ -766,9 +800,6 @@ func (e *LiveEngine) runStereoLoop(name, ringPath string, hub *FrameHub) {
 	for {
 		select {
 		case <-e.stopCh:
-			if ring != nil {
-				ring.Close()
-			}
 			return
 		default:
 		}
@@ -780,20 +811,26 @@ func (e *LiveEngine) runStereoLoop(name, ringPath string, hub *FrameHub) {
 			myGen = g
 		}
 		if e.mem == nil || atomic.LoadInt32(&hub.viewers) == 0 {
-			time.Sleep(150 * time.Millisecond)
+			if !e.sleep(150 * time.Millisecond) {
+				return
+			}
 			continue
 		}
 		if ring == nil {
 			ring = tryOpenRing(ringPath)
 			e.setRingStatus(name, ring != nil)
 			if ring == nil {
-				time.Sleep(1 * time.Second)
+				if !e.sleep(1 * time.Second) {
+					return
+				}
 				continue
 			}
 		}
 		p, head, ok := ring.ReadLatest(metaBuf)
 		if !ok || head == ring.lastSeq {
-			time.Sleep(15 * time.Millisecond)
+			if !e.sleep(15 * time.Millisecond) {
+				return
+			}
 			continue
 		}
 		metaBuf = p
@@ -804,7 +841,9 @@ func (e *LiveEngine) runStereoLoop(name, ringPath string, hub *FrameHub) {
 		}
 		raw, err := e.mem.Read(sm.PhysAddr, sm.Width*sm.Height, pixBuf)
 		if err != nil {
-			time.Sleep(100 * time.Millisecond)
+			if !e.sleep(100 * time.Millisecond) {
+				return
+			}
 			continue
 		}
 		pixBuf = raw
@@ -820,7 +859,9 @@ func (e *LiveEngine) runStereoLoop(name, ringPath string, hub *FrameHub) {
 			hub.Update(out, sm.Seq, sm.PtsNS, sm.Width, sm.Height, len(out))
 			e.updateStereoSync()
 		}
-		time.Sleep(interval)
+		if !e.sleep(interval) {
+			return
+		}
 	}
 }
 
@@ -887,6 +928,11 @@ func RenderDepthJPEG(df *DepthFrame) []byte {
 func (e *LiveEngine) runDepthLoop() {
 	const ringPath = "/dev/shm/md_bus_v2__data_log_vae__depth__data"
 	var ring *ShmRing
+	defer func() {
+		if ring != nil {
+			ring.Close()
+		}
+	}()
 	var myGen int64
 	buf := make([]byte, 0, 16384)
 	interval := time.Second / time.Duration(maxInt(1, e.depthFPS))
@@ -894,9 +940,6 @@ func (e *LiveEngine) runDepthLoop() {
 	for {
 		select {
 		case <-e.stopCh:
-			if ring != nil {
-				ring.Close()
-			}
 			return
 		default:
 		}
@@ -911,7 +954,9 @@ func (e *LiveEngine) runDepthLoop() {
 			ring = tryOpenRing(ringPath)
 			e.setRingStatus("depth", ring != nil)
 			if ring == nil {
-				time.Sleep(1 * time.Second)
+				if !e.sleep(1 * time.Second) {
+					return
+				}
 				continue
 			}
 		}
@@ -930,7 +975,9 @@ func (e *LiveEngine) runDepthLoop() {
 				}
 			}
 		}
-		time.Sleep(interval)
+		if !e.sleep(interval) {
+			return
+		}
 	}
 }
 

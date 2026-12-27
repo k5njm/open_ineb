@@ -5,9 +5,11 @@ import (
 	"encoding/binary"
 	"net/http"
 	"net/http/httptest"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func makeAnnexBNAL(nalType byte, body []byte) []byte {
@@ -316,5 +318,52 @@ func TestCSRFProtectionAndWebSocketOriginCheck(t *testing.T) {
 	wsRec := httptest.NewRecorder()
 	if _, _, err := upgradeWebSocket(wsRec, wsReq); err == nil || wsRec.Code != http.StatusForbidden {
 		t.Fatalf("expected cross-origin WS upgrade to fail with 403, got code=%d err=%v", wsRec.Code, err)
+	}
+}
+
+func TestMjpegTranscoderStopRaceFree(t *testing.T) {
+	hub := NewFrameHub()
+	// Echo stdin to stdout with JPEG markers so both stdout reader and stdin writer are active
+	fakeJpg := []byte{0xff, 0xd8, 0x01, 0x02, 0x03, 0xff, 0xd9}
+	pkt := BuildHevcPacket(fakeJpg, 1, 1000, 960, 720, true, false, true)
+
+	tr, err := startMjpegTranscoderCmd(hub, exec.Command("cat"), pkt)
+	if err != nil {
+		t.Fatalf("startMjpegTranscoderCmd failed: %v", err)
+	}
+	for i := 0; i < 10; i++ {
+		tr.Enqueue(BuildHevcPacket(fakeJpg, uint64(i+2), uint64((i+2)*1000), 960, 720, true, false, true))
+	}
+	// Wait briefly for at least one frame to flow through cat -> hub
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for len(hub.Snapshot()) == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !bytes.Equal(hub.Snapshot(), fakeJpg) {
+		t.Fatalf("expected echoed JPEG frame, got %x", hub.Snapshot())
+	}
+	// Concurrent Stop calls must be race-free and respect StdoutPipe Wait ordering
+	done := make(chan struct{})
+	go func() {
+		tr.Stop()
+		close(done)
+	}()
+	tr.Stop()
+	<-done
+	if tr.Alive() {
+		t.Fatal("transcoder should not be alive after Stop")
+	}
+}
+
+func TestLiveEngineStartStopLifecycle(t *testing.T) {
+	eng := NewLiveEngine(8, 5, 20)
+	eng.Start()
+	time.Sleep(30 * time.Millisecond)
+	start := time.Now()
+	eng.Stop()
+	// Calling Stop twice must be safe
+	eng.Stop()
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("LiveEngine.Stop() took too long (%v); worker loops did not exit promptly", elapsed)
 	}
 }
