@@ -673,19 +673,32 @@ async function tryLoadOpenBeniAssets() {
     headYaw.add(headPitch);
     attachUrdfVisual(headPitch, mHead, [0, 0, -0.1469], [Math.PI / 2, 0, 0]);
 
-    // 14 SK6812 RGBW hex eye LEDs on the official head visor (URDF head frame: X=+0.0525, Y=+-0.031, Z=+0.036)
-    const uLedGeo = new THREE.SphereGeometry(0.0033, 12, 12);
+    // 14 SK6812 RGBW hex eye LEDs + frosted diffuser discs on the official head visor
+    // (URDF head frame: X=+0.0525, Y=+-0.031, Z=+0.036)
+    const uLedGeo = new THREE.SphereGeometry(0.0040, 12, 12);
+    const diffuserGeo = new THREE.CircleGeometry(0.0165, 24);
     urdfLedMeshes = [];
+    urdfRig.eyeDiffusers = [];
+    for (const ey of [-0.031, +0.031]) {
+      const dMat = new THREE.MeshBasicMaterial({
+        color: 0xffdfb0, transparent: true, opacity: 0.28, side: THREE.DoubleSide,
+      });
+      const disc = new THREE.Mesh(diffuserGeo, dMat);
+      disc.rotation.y = Math.PI / 2;
+      disc.position.set(0.0528, ey, 0.0355);
+      headPitch.add(disc);
+      urdfRig.eyeDiffusers.push(disc);
+    }
     for (let idx = 0; idx < 14; idx++) {
       const isRightViewer = idx >= 7;
       const [lx, ly] = EYE_LOCAL_2D[idx % 7];
       // Looking at Beni from +X toward -X: viewer's left is -Y, viewer's right is +Y
       const eyeCenterY = isRightViewer ? +0.031 : -0.031;
       const mat = new THREE.MeshStandardMaterial({
-        color: 0x111111, emissive: 0x000000, emissiveIntensity: 2.5, roughness: 0.15,
+        color: 0x111111, emissive: 0x000000, emissiveIntensity: 2.8, roughness: 0.15,
       });
       const lm = new THREE.Mesh(uLedGeo, mat);
-      lm.position.set(0.0522, eyeCenterY + lx * 0.0105, 0.0355 + ly * 0.0105);
+      lm.position.set(0.0520, eyeCenterY + lx * 0.0105, 0.0355 + ly * 0.0105);
       headPitch.add(lm);
       urdfLedMeshes.push(lm);
     }
@@ -747,9 +760,10 @@ function applyRobotPose({ height = 16, roll = 0, gimbal_pitch = 0, gimbal_yaw = 
   curArrow.setDirection(dir.normalize());
 
   if (useUrdfRig) {
-    // Official Open-Beni URDF rig (base_z in 0.085m .. 0.170m, neutral height=16 -> 0.118m)
+    // Official Open-Beni URDF rig (base_z in 0.084m .. 0.166m, neutral height=16 -> 0.126m)
+    // Hardware-verified sign: roll > 0 leans to Beni's LEFT (viewer's RIGHT) -> URDF rotation.x < 0
     const baseZ = 0.084 + (Math.max(0, Math.min(31, height)) / 31.0) * 0.082 + jump_h;
-    const rollRad = roll * 0.42;
+    const rollRad = -roll * 0.42;
     urdfRig.root.position.set(posX, 0, posZ);
     urdfRig.root.rotation.y = -heading;
 
@@ -778,7 +792,7 @@ function applyRobotPose({ height = 16, roll = 0, gimbal_pitch = 0, gimbal_yaw = 
     beniRoot.position.set(posX, 0, posZ);
     beniRoot.rotation.y = -heading;
     torsoGroup.position.set(0, torsoY, 0);
-    torsoGroup.rotation.z = -roll * 0.65;
+    torsoGroup.rotation.z = roll * 0.65;
     gimbalYawGroup.rotation.y = -gimbal_yaw * 1.35;
     gimbalPitchGroup.rotation.x = -gimbal_pitch * 0.75;
 
@@ -806,6 +820,18 @@ function applyRobotPose({ height = 16, roll = 0, gimbal_pitch = 0, gimbal_yaw = 
       mat.emissiveIntensity = 0.25 + c.intensity * 2.4;
       const svgC = document.getElementById(`svg-led-${i}`);
       if (svgC) svgC.setAttribute('fill', c.css);
+    }
+    if (useUrdfRig && urdfRig.eyeDiffusers && urdfRig.eyeDiffusers.length === 2) {
+      for (let e = 0; e < 2; e++) {
+        let er = 0, eg = 0, eb = 0;
+        for (let j = 0; j < 7; j++) {
+          const c = rgbwHexToCss(leds[e * 7 + j]);
+          er += c.r; eg += c.g; eb += c.b;
+        }
+        const m = urdfRig.eyeDiffusers[e].material;
+        m.color.setRGB(er / (7 * 255), eg / (7 * 255), eb / (7 * 255));
+        m.opacity = 0.12 + ((er + eg + eb) / (7 * 3 * 255)) * 0.42;
+      }
     }
     if (activeLight) {
       activeLight.color.setRGB(avgR / (14 * 255), avgG / (14 * 255), avgB / (14 * 255));

@@ -36,10 +36,10 @@ import mba_tool  # noqa: E402
 SIM_DIR = Path(__file__).resolve().parent
 INDEX_HTML = SIM_DIR / "index.html"
 
-# Empirical yaw rate scaling: body_yaw_rate=1.0 corresponds to ~3.0 rad/s (~172 deg/s)
-YAW_RATE_RAD_PER_UNIT = 3.0
-# First-order yaw actuator time constant (s) to model wheel ramp-up lag
-YAW_LAG_TAU_S = 0.28
+# Hardware-calibrated yaw dynamics (measured from live Beni LZ110 video):
+# body_yaw_rate=1.0 -> ~4.6 rad/s steady-state (~264 deg/s) with ~0.48s actuator ramp lag
+YAW_RATE_RAD_PER_UNIT = 4.6
+YAW_LAG_TAU_S = 0.48
 
 
 def analyze_motion(m: mba_tool.MbaMotion) -> dict[str, Any]:
