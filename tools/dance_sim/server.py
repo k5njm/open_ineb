@@ -141,11 +141,15 @@ class SimState:
         motions_dir: Path | None = None,
         audio_dir: Path | None = None,
         assets_dir: Path | None = None,
+        video_path: Path | None = None,
+        video_offset_s: float = 0.0,
     ) -> None:
         self.motions: dict[str, Path] = {}
         self.wav_override: Path | None = wav_path if (wav_path and wav_path.exists()) else None
         self.audio_dir: Path | None = audio_dir if (audio_dir and audio_dir.is_dir()) else None
         self.assets_dir: Path | None = discover_assets_dir(assets_dir)
+        self.video_path: Path | None = video_path if (video_path and video_path.exists()) else None
+        self.video_offset_s: float = float(video_offset_s)
         self.default_key: str | None = None
 
         if mba_path and mba_path.exists():
@@ -266,8 +270,19 @@ def make_handler(state: SimState) -> type[BaseHTTPRequestHandler]:
                     {
                         "default": state.default_key,
                         "motions": list(state.motions.keys()),
+                        "video_url": "/api/video" if state.video_path else None,
+                        "video_name": state.video_path.name if state.video_path else None,
+                        "video_offset_s": state.video_offset_s,
                     }
                 )
+                return
+
+            if parsed.path == "/api/video":
+                if not state.video_path or not state.video_path.exists():
+                    self.send_error(404, "No reference video configured")
+                    return
+                ctype = mimetypes.guess_type(str(state.video_path))[0] or "video/mp4"
+                self._send_file_range(state.video_path, ctype)
                 return
 
             if parsed.path == "/api/motion":
@@ -379,6 +394,8 @@ def create_server(
     motions_dir: Path | None = None,
     audio_dir: Path | None = None,
     assets_dir: Path | None = None,
+    video_path: Path | None = None,
+    video_offset_s: float = 0.0,
 ) -> ThreadingHTTPServer:
     state = SimState(
         mba_path=mba_path,
@@ -386,6 +403,8 @@ def create_server(
         motions_dir=motions_dir,
         audio_dir=audio_dir,
         assets_dir=assets_dir,
+        video_path=video_path,
+        video_offset_s=video_offset_s,
     )
     return ThreadingHTTPServer((host, port), make_handler(state))
 
@@ -404,6 +423,8 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Path to Mondo-Robotics/open-beni assets/beni_base directory (auto-detected if omitted)",
     )
+    ap.add_argument("--video", type=Path, default=None, help="Optional real-robot video (.mp4/.mov) for synced PiP comparison")
+    ap.add_argument("--video-offset", type=float, default=0.0, help="Video timestamp (s) where .mba frame 0 starts")
     ap.add_argument("--open", action="store_true", help="Open browser automatically")
     args = ap.parse_args(argv)
 
@@ -415,6 +436,8 @@ def main(argv: list[str] | None = None) -> int:
         motions_dir=args.motions_dir,
         audio_dir=args.audio_dir,
         assets_dir=args.assets_dir,
+        video_path=args.video,
+        video_offset_s=args.video_offset,
     )
     url = f"http://{args.host}:{srv.server_address[1]}/"
     print(f"Beni 3D Dance & Behavior Simulator running at {url}")

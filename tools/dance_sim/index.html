@@ -73,6 +73,35 @@
     font-size: 18px; font-weight: 600; z-index: 20; pointer-events: none;
   }
   .drop-overlay.show { display: flex; }
+  .pip-box {
+    position: absolute; bottom: 12px; left: 12px; z-index: 12;
+    width: 340px; background: rgba(16, 20, 26, 0.92);
+    border: 1px solid var(--border); border-radius: 10px;
+    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.55);
+    overflow: hidden; display: none; flex-direction: column;
+    backdrop-filter: blur(8px);
+  }
+  .pip-box.show { display: flex; }
+  .pip-box.size-s { width: 240px; }
+  .pip-box.size-m { width: 360px; }
+  .pip-box.size-l { width: 520px; }
+  .pip-header {
+    display: flex; align-items: center; gap: 6px; padding: 5px 8px;
+    background: rgba(29, 35, 44, 0.95); border-bottom: 1px solid var(--border);
+    cursor: move; user-select: none; font-size: 11px;
+  }
+  .pip-header .pip-title { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+  .pip-header .btn { padding: 2px 6px; font-size: 10px; }
+  .pip-video { width: 100%; display: block; background: #000; }
+  .pip-controls {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 4px; padding: 6px 8px;
+    background: rgba(22, 27, 34, 0.95); border-top: 1px solid var(--border); font-size: 11px;
+  }
+  .pip-controls input[type="number"] {
+    width: 58px; background: #0e1116; color: var(--text); border: 1px solid var(--border);
+    border-radius: 4px; padding: 2px 4px; font-size: 11px; font-variant-numeric: tabular-nums;
+  }
+  .pip-controls .btn { padding: 2px 5px; font-size: 10px; }
   .sidebar {
     background: var(--panel); border-left: 1px solid var(--border);
     overflow-y: auto; padding: 12px; display: flex; flex-direction: column; gap: 12px;
@@ -135,6 +164,10 @@
     <label class="btn" title="Load local .wav audio">
       Load .wav <input id="wav-file-input" type="file" accept=".wav,.mp3,.ogg" hidden />
     </label>
+    <label class="btn" title="Load real-robot video (.mp4/.mov) for synced PiP">
+      Load Video <input id="vid-file-input" type="file" accept="video/*,.mov,.mp4,.webm" hidden />
+    </label>
+    <button class="btn" id="btn-pip-toggle" title="Toggle Real-Video PiP" style="display:none;">📹 PiP</button>
   </header>
 
   <div class="viewport-wrap" id="viewport-wrap">
@@ -147,7 +180,26 @@
       <button class="btn" id="btn-reset-pos">Reset Heading</button>
     </div>
     <div class="hud-badge safe" id="safety-badge">COUNTER SAFE</div>
-    <div class="drop-overlay" id="drop-overlay">Drop .mba or .wav file to load</div>
+    <div class="drop-overlay" id="drop-overlay">Drop .mba, .wav, or .mp4/.mov file to load</div>
+    <div class="pip-box size-m" id="pip-box">
+      <div class="pip-header" id="pip-drag-handle">
+        <span class="pip-title" id="pip-title">Real Video PiP</span>
+        <button class="btn" id="pip-mute" title="Toggle video audio">🔇</button>
+        <button class="btn" id="pip-size" title="Cycle PiP size">M</button>
+        <button class="btn" id="pip-close" title="Hide PiP">✕</button>
+      </div>
+      <video class="pip-video" id="pip-video" muted playsinline preload="auto"></video>
+      <div class="pip-controls">
+        <span style="color:var(--muted);">Sync offset:</span>
+        <button class="btn" data-nudge="-0.1">-0.1s</button>
+        <button class="btn" data-nudge="-0.02">-0.02</button>
+        <input type="number" id="pip-offset" value="0.00" step="0.02" />
+        <button class="btn" data-nudge="0.02">+0.02</button>
+        <button class="btn" data-nudge="0.1">+0.1s</button>
+        <span style="color:var(--muted);margin-left:auto;">Op:</span>
+        <input type="range" id="pip-opacity" min="0.25" max="1" step="0.05" value="1" style="width:48px;" />
+      </div>
+    </div>
   </div>
 
   <aside class="sidebar">
@@ -749,6 +801,32 @@ let manualLeds = Array(14).fill('180600D0');
 let silPollTimer = null;
 
 const audioEl = document.getElementById('audio-el');
+const pipBox = document.getElementById('pip-box');
+const pipVideo = document.getElementById('pip-video');
+const pipOffsetInput = document.getElementById('pip-offset');
+const btnPipToggle = document.getElementById('btn-pip-toggle');
+let hasPipVideo = false;
+let pipOffsetS = 0.0;
+
+function syncPipVideo(targetSimTime, forceSeek = false) {
+  if (!hasPipVideo || !pipBox.classList.contains('show')) return;
+  const targetVidT = Math.max(0, targetSimTime + pipOffsetS);
+  if (forceSeek || Math.abs(pipVideo.currentTime - targetVidT) > 0.10) {
+    try { pipVideo.currentTime = targetVidT; } catch {}
+  }
+}
+
+function loadPipVideo(url, title, offsetS = 0.0) {
+  pipVideo.src = url;
+  pipVideo.load();
+  hasPipVideo = true;
+  pipOffsetS = Number.isFinite(offsetS) ? offsetS : 0.0;
+  pipOffsetInput.value = pipOffsetS.toFixed(2);
+  document.getElementById('pip-title').textContent = `📹 ${title || 'Real Video'}`;
+  btnPipToggle.style.display = '';
+  pipBox.classList.add('show');
+  pipVideo.addEventListener('loadedmetadata', () => syncPipVideo(simTime, true), { once: true });
+}
 const scrubber = document.getElementById('scrubber');
 const timecodeEl = document.getElementById('timecode');
 const btnPlay = document.getElementById('btn-play');
@@ -970,14 +1048,18 @@ function animate(now) {
       simTime += dt * spd;
     }
     const f = Math.floor(simTime * motion.fps);
+    syncPipVideo(simTime, false);
     if (f >= motion.frame_count) {
       if (document.getElementById('chk-loop').checked) {
         simTime = 0;
         if (audioEl.src) { audioEl.currentTime = 0; audioEl.play().catch(() => {}); }
+        syncPipVideo(0, true);
+        if (hasPipVideo && pipBox.classList.contains('show')) pipVideo.play().catch(() => {});
         renderFrame(0);
       } else {
         playing = false;
         btnPlay.textContent = '▶ Play';
+        if (hasPipVideo) pipVideo.pause();
         renderFrame(motion.frame_count - 1);
       }
     } else {
@@ -1019,8 +1101,14 @@ btnPlay.addEventListener('click', () => {
       audioEl.currentTime = simTime;
       audioEl.play().catch(() => {});
     }
-  } else if (audioEl.src) {
-    audioEl.pause();
+    if (hasPipVideo && pipBox.classList.contains('show')) {
+      pipVideo.playbackRate = spd;
+      syncPipVideo(simTime, true);
+      pipVideo.play().catch(() => {});
+    }
+  } else {
+    if (audioEl.src) audioEl.pause();
+    if (hasPipVideo) pipVideo.pause();
   }
 });
 
@@ -1028,6 +1116,7 @@ document.getElementById('btn-restart').addEventListener('click', () => {
   if (!motion) return;
   simTime = 0;
   if (audioEl.src) audioEl.currentTime = 0;
+  syncPipVideo(0, true);
   renderFrame(0);
 });
 
@@ -1036,11 +1125,14 @@ scrubber.addEventListener('input', () => {
   const f = parseInt(scrubber.value, 10);
   simTime = f / motion.fps;
   if (audioEl.src) audioEl.currentTime = simTime;
+  syncPipVideo(simTime, true);
   renderFrame(f);
 });
 
 document.getElementById('speed-select').addEventListener('change', (e) => {
-  audioEl.playbackRate = parseFloat(e.target.value);
+  const spd = parseFloat(e.target.value);
+  audioEl.playbackRate = spd;
+  if (hasPipVideo) pipVideo.playbackRate = spd;
 });
 
 document.getElementById('chk-yaw-lag').addEventListener('change', () => {
@@ -1145,6 +1237,77 @@ document.getElementById('mba-file-input').addEventListener('change', (e) => {
 document.getElementById('wav-file-input').addEventListener('change', (e) => {
   if (e.target.files[0]) loadLocalWavFile(e.target.files[0]);
 });
+document.getElementById('vid-file-input').addEventListener('change', (e) => {
+  const f = e.target.files[0];
+  if (f) loadPipVideo(URL.createObjectURL(f), f.name, pipOffsetS);
+});
+
+// PiP controls & dragging
+btnPipToggle.addEventListener('click', () => {
+  pipBox.classList.toggle('show');
+  if (pipBox.classList.contains('show')) {
+    syncPipVideo(simTime, true);
+    if (playing) pipVideo.play().catch(() => {});
+  } else {
+    pipVideo.pause();
+  }
+});
+document.getElementById('pip-close').addEventListener('click', () => {
+  pipBox.classList.remove('show');
+  pipVideo.pause();
+});
+document.getElementById('pip-mute').addEventListener('click', (e) => {
+  pipVideo.muted = !pipVideo.muted;
+  e.target.textContent = pipVideo.muted ? '🔇' : '🔊';
+});
+const PIP_SIZES = ['size-s', 'size-m', 'size-l'];
+const PIP_LABELS = ['S', 'M', 'L'];
+let pipSizeIdx = 1;
+document.getElementById('pip-size').addEventListener('click', (e) => {
+  pipBox.classList.remove(PIP_SIZES[pipSizeIdx]);
+  pipSizeIdx = (pipSizeIdx + 1) % PIP_SIZES.length;
+  pipBox.classList.add(PIP_SIZES[pipSizeIdx]);
+  e.target.textContent = PIP_LABELS[pipSizeIdx];
+});
+pipOffsetInput.addEventListener('input', () => {
+  const v = parseFloat(pipOffsetInput.value);
+  if (Number.isFinite(v)) { pipOffsetS = v; syncPipVideo(simTime, true); }
+});
+document.querySelectorAll('[data-nudge]').forEach((b) => {
+  b.addEventListener('click', () => {
+    pipOffsetS = Math.round((pipOffsetS + parseFloat(b.dataset.nudge)) * 100) / 100;
+    pipOffsetInput.value = pipOffsetS.toFixed(2);
+    syncPipVideo(simTime, true);
+  });
+});
+document.getElementById('pip-opacity').addEventListener('input', (e) => {
+  pipBox.style.opacity = e.target.value;
+});
+
+// Draggable PiP header
+(() => {
+  const handle = document.getElementById('pip-drag-handle');
+  let dragging = false, sx = 0, sy = 0, origL = 0, origT = 0;
+  handle.addEventListener('mousedown', (e) => {
+    if (e.target.tagName === 'BUTTON') return;
+    dragging = true;
+    const rect = pipBox.getBoundingClientRect();
+    const pRect = vpWrap.getBoundingClientRect();
+    origL = rect.left - pRect.left;
+    origT = rect.top - pRect.top;
+    sx = e.clientX; sy = e.clientY;
+    pipBox.style.bottom = 'auto'; pipBox.style.right = 'auto';
+    pipBox.style.left = origL + 'px'; pipBox.style.top = origT + 'px';
+  });
+  window.addEventListener('mousemove', (e) => {
+    if (!dragging) return;
+    const pRect = vpWrap.getBoundingClientRect();
+    const nl = Math.max(0, Math.min(pRect.width - 80, origL + (e.clientX - sx)));
+    const nt = Math.max(0, Math.min(pRect.height - 60, origT + (e.clientY - sy)));
+    pipBox.style.left = nl + 'px'; pipBox.style.top = nt + 'px';
+  });
+  window.addEventListener('mouseup', () => { dragging = false; });
+})();
 
 const vpWrap = document.getElementById('viewport-wrap');
 const dropOverlay = document.getElementById('drop-overlay');
@@ -1155,6 +1318,7 @@ vpWrap.addEventListener('drop', (e) => {
   for (const f of e.dataTransfer.files) {
     if (f.name.endsWith('.mba')) uploadMbaFile(f);
     else if (/\.(wav|mp3|ogg)$/i.test(f.name)) loadLocalWavFile(f);
+    else if (/\.(mp4|mov|webm|m4v)$/i.test(f.name)) loadPipVideo(URL.createObjectURL(f), f.name, pipOffsetS);
   }
 });
 
@@ -1177,6 +1341,9 @@ async function bootstrap() {
 
   const res = await fetch('/api/list');
   const lst = await res.json();
+  if (lst.video_url) {
+    loadPipVideo(lst.video_url, lst.video_name || 'Real Video', lst.video_offset_s || 0.0);
+  }
   motionSelect.innerHTML = '';
   for (const name of lst.motions) {
     const opt = document.createElement('option');
