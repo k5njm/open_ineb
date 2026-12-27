@@ -72,7 +72,8 @@
     display: flex; align-items: center; justify-content: center; overflow: hidden;
   }
   .stage img { width: 100%; height: 100%; object-fit: contain; display: block; }
-  .stage canvas { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+  .stage canvas { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; z-index: 2; }
+  .stage canvas.wc-video { object-fit: contain; display: none; z-index: 1; }
   .meta-bar {
     display: flex; flex-wrap: wrap; gap: 8px; padding: 7px 12px;
     border-top: 1px solid var(--border); font-family: ui-monospace, Menlo, monospace;
@@ -236,10 +237,16 @@
     <div class="card">
       <div class="card-head">
         <span class="name">1. Front Gimbal (A350 SC532HS) + HUD</span>
-        <span class="sub" id="h-front">H.265→MJPEG</span>
+        <div class="rc-row">
+          <span class="badge" id="b-front-mode">Detecting…</span>
+          <a class="btn good" id="btn-https-upgrade" style="display:none;padding:2px 7px;font-size:11px" title="Open over HTTPS to unlock browser hardware WebCodecs (~50ms latency, 0% X5 CPU)">⚡ HTTPS WebCodecs</a>
+          <button class="btn" id="btn-front-toggle" style="padding:2px 7px;font-size:11px" onclick="cycleFrontTransport()" title="Switch between WebCodecs HEVC and low-latency MJPEG">Auto</button>
+          <span class="sub" id="h-front">H.265</span>
+        </div>
       </div>
       <div class="stage">
-        <img id="live-front" data-stream="/stream/front" alt="Front Gimbal" />
+        <img id="live-front" data-front-stream="1" alt="Front Gimbal" />
+        <canvas id="live-front-wc" class="wc-video"></canvas>
         <canvas id="hud-live"></canvas>
       </div>
       <div class="meta-bar">
@@ -301,7 +308,8 @@
         <span class="sub" id="rc-gp-status">Keyboard: WASD + Q/E + Arrows · Gamepad: none</span>
       </div>
       <div class="stage">
-        <img id="rc-front" data-stream="/stream/front" alt="RC Front View" />
+        <img id="rc-front" data-front-stream="1" alt="RC Front View" />
+        <canvas id="rc-front-wc" class="wc-video"></canvas>
         <canvas id="hud-rc"></canvas>
       </div>
       <div class="meta-bar">
@@ -590,8 +598,272 @@ let standbyMode = false;
 let liveStreamsOn = true;
 let sseConn = null;
 
-// ---- Tab management & lazy MJPEG mounting (0% idle CPU when not watching!) ----
+// ---- Front Camera Zero-Transcode WebCodecs HEVC + Low-Latency MJPEG Fallback ----
+let frontPref = 'auto'; // 'auto' | 'webcodecs' | 'mjpeg'
+let wcHevcConfig = null;
+let wcProbed = false;
+let wcProbePromise = null;
+let frontActiveMode = 'idle'; // 'webcodecs' | 'mjpeg' | 'idle'
+let frontTarget = null; // 'live' | 'rc' | null
+let frontWS = null;
+let frontDecoder = null;
+let frontNeedKey = true;
+let frontRenderedFrames = 0;
+let frontReconnectTimer = null;
+let frontClientFPS = 0;
+let frontFpsFrames = 0;
+let frontFpsWin = performance.now();
+let frontWsSrc60 = false;
+let serverTlsPort = '';
+
+async function probeHevcWebCodecs() {
+  if (wcProbed) return wcHevcConfig;
+  if (wcProbePromise) return wcProbePromise;
+  wcProbePromise = (async () => {
+    if (!window.isSecureContext || typeof VideoDecoder !== 'function' || typeof EncodedVideoChunk !== 'function') {
+      wcProbed = true;
+      wcHevcConfig = null;
+      return null;
+    }
+    // Annex-B byte streams omit `description`; probe hev1.* first per W3C WebCodecs HEVC registration
+    const codecs = ['hev1.1.6.L93.B0', 'hev1.1.6.L120.90', 'hev1.1.6.L93.90', 'hev1.1.6.L150.90', 'hvc1.1.6.L93.B0'];
+    for (const accel of ['prefer-hardware', 'no-preference']) {
+      for (const codec of codecs) {
+        try {
+          const cfg = { codec, optimizeForLatency: true, hardwareAcceleration: accel };
+          const sup = await VideoDecoder.isConfigSupported(cfg);
+          if (sup && sup.supported) {
+            wcHevcConfig = cfg;
+            wcProbed = true;
+            return wcHevcConfig;
+          }
+        } catch (_) {}
+      }
+    }
+    wcProbed = true;
+    wcHevcConfig = null;
+    return null;
+  })();
+  return wcProbePromise;
+}
+
+function updateFrontBadges() {
+  const badge = document.getElementById('b-front-mode');
+  const toggleBtn = document.getElementById('btn-front-toggle');
+  const httpsLink = document.getElementById('btn-https-upgrade');
+  if (toggleBtn) {
+    toggleBtn.textContent = frontPref === 'auto' ? 'Auto' : (frontPref === 'webcodecs' ? 'Force WC' : 'Force MJPEG');
+  }
+  if (httpsLink) {
+    if (!window.isSecureContext && serverTlsPort) {
+      httpsLink.href = `https://${location.hostname}:${serverTlsPort}/`;
+      httpsLink.textContent = `⚡ HTTPS (:${serverTlsPort}) WebCodecs`;
+      httpsLink.style.display = 'inline-flex';
+    } else {
+      httpsLink.style.display = 'none';
+    }
+  }
+  if (!badge) return;
+  if (frontActiveMode === 'webcodecs') {
+    const srcTag = frontWsSrc60 ? '60fps FPV' : '10fps';
+    badge.textContent = `⚡ WebCodecs HEVC · ${srcTag}` + (frontClientFPS > 0 ? ` (${frontClientFPS}fps)` : '');
+    badge.className = 'badge live';
+  } else if (frontActiveMode === 'mjpeg') {
+    const reason = !window.isSecureContext ? 'HTTP' : (frontPref === 'mjpeg' ? 'Manual' : 'Fallback');
+    badge.textContent = `MJPEG Low-Lat (${reason})`;
+    badge.className = 'badge warn';
+  } else {
+    badge.textContent = 'Paused';
+    badge.className = 'badge';
+  }
+}
+
+function stopFrontStream() {
+  if (frontReconnectTimer) { clearTimeout(frontReconnectTimer); frontReconnectTimer = null; }
+  if (frontWS) {
+    try { frontWS.onclose = null; frontWS.onerror = null; frontWS.onmessage = null; frontWS.close(); } catch (_) {}
+    frontWS = null;
+  }
+  if (frontDecoder) {
+    try { if (frontDecoder.state !== 'closed') frontDecoder.close(); } catch (_) {}
+    frontDecoder = null;
+  }
+  for (const id of ['live-front', 'rc-front']) {
+    const img = document.getElementById(id);
+    if (img && img.getAttribute('src')) img.removeAttribute('src');
+    if (img) img.style.display = 'block';
+    const cv = document.getElementById(id + '-wc');
+    if (cv) cv.style.display = 'none';
+  }
+  frontActiveMode = 'idle';
+  frontTarget = null;
+  frontClientFPS = 0;
+  updateFrontBadges();
+}
+
+function startFrontMJPEG(target) {
+  stopFrontStream();
+  frontTarget = target;
+  frontActiveMode = 'mjpeg';
+  const img = document.getElementById(target + '-front');
+  const cv = document.getElementById(target + '-front-wc');
+  if (cv) cv.style.display = 'none';
+  if (img) {
+    img.style.display = 'block';
+    img.setAttribute('src', '/stream/front?t=' + Date.now());
+  }
+  updateFrontBadges();
+}
+
+function startFrontWebCodecs(target) {
+  stopFrontStream();
+  if (!wcHevcConfig) { startFrontMJPEG(target); return; }
+  frontTarget = target;
+  frontActiveMode = 'webcodecs';
+  frontNeedKey = true;
+  frontRenderedFrames = 0;
+  frontFpsFrames = 0;
+  frontFpsWin = performance.now();
+
+  const img = document.getElementById(target + '-front');
+  const cv = document.getElementById(target + '-front-wc');
+  if (img) { img.removeAttribute('src'); img.style.display = 'none'; }
+  if (cv) cv.style.display = 'block';
+  const ctx = cv ? cv.getContext('2d', { alpha: false, desynchronized: true }) : null;
+
+  const fallback = (why) => {
+    console.warn('[front-wc] falling back to MJPEG:', why);
+    if (frontTarget === target && frontActiveMode === 'webcodecs') {
+      wcHevcConfig = null;
+      startFrontMJPEG(target);
+    }
+  };
+
+  try {
+    frontDecoder = new VideoDecoder({
+      output: (frame) => {
+        try {
+          if (cv && ctx) {
+            const dw = frame.displayWidth || frame.codedWidth || 960;
+            const dh = frame.displayHeight || frame.codedHeight || 720;
+            if (cv.width !== dw || cv.height !== dh) { cv.width = dw; cv.height = dh; }
+            ctx.drawImage(frame, 0, 0, dw, dh);
+          }
+          frontRenderedFrames++;
+          frontFpsFrames++;
+          const now = performance.now();
+          if (now - frontFpsWin >= 1000) {
+            frontClientFPS = Math.round(frontFpsFrames * 1000 / (now - frontFpsWin));
+            frontFpsFrames = 0;
+            frontFpsWin = now;
+            updateFrontBadges();
+          }
+        } finally {
+          frame.close();
+        }
+      },
+      error: (err) => fallback(err && err.message ? err.message : 'VideoDecoder error'),
+    });
+    frontDecoder.configure(wcHevcConfig);
+  } catch (err) {
+    fallback(err.message || 'configure failed');
+    return;
+  }
+
+  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  const ws = new WebSocket(`${proto}//${location.host}/ws/front/hevc`);
+  ws.binaryType = 'arraybuffer';
+  frontWS = ws;
+
+  ws.onmessage = (ev) => {
+    if (frontWS !== ws || !frontDecoder || frontDecoder.state !== 'configured') return;
+    const buf = ev.data;
+    if (!(buf instanceof ArrayBuffer) || buf.byteLength <= 16) return;
+    const dv = new DataView(buf);
+    const flags = dv.getUint8(0);
+    const isKey = (flags & 1) !== 0;
+    const is60 = (flags & 2) !== 0;
+    if (is60 !== frontWsSrc60) {
+      frontWsSrc60 = is60;
+      updateFrontBadges();
+    }
+    if (frontNeedKey && !isKey) return;
+    if (!isKey && frontDecoder.decodeQueueSize > 3) {
+      frontNeedKey = true;
+      return;
+    }
+    const ptsUs = Number(dv.getBigUint64(8, true));
+    const payload = new Uint8Array(buf, 16);
+    try {
+      frontDecoder.decode(new EncodedVideoChunk({
+        type: isKey ? 'key' : 'delta',
+        timestamp: ptsUs,
+        data: payload,
+      }));
+      if (isKey) frontNeedKey = false;
+    } catch (err) {
+      fallback(err.message || 'decode failed');
+    }
+  };
+
+  ws.onerror = () => {
+    if (frontWS !== ws) return;
+    if (frontRenderedFrames === 0) fallback('WebSocket connect failed');
+  };
+
+  ws.onclose = () => {
+    if (frontWS !== ws) return;
+    if (frontRenderedFrames === 0) {
+      fallback('WebSocket closed before first frame');
+    } else if (frontTarget === target && !standbyMode && (activeTab === 'live' ? liveStreamsOn : activeTab === 'rc')) {
+      frontReconnectTimer = setTimeout(() => {
+        if (frontTarget === target) startFrontWebCodecs(target);
+      }, 1500);
+    }
+  };
+  updateFrontBadges();
+}
+
+async function ensureFrontStream(target) {
+  const want = !standbyMode && ((target === 'live' && liveStreamsOn) || target === 'rc');
+  if (!want) {
+    stopFrontStream();
+    return;
+  }
+  await probeHevcWebCodecs();
+  const useWC = frontPref !== 'mjpeg' && !!wcHevcConfig;
+  const wantMode = useWC ? 'webcodecs' : 'mjpeg';
+  if (frontTarget === target && frontActiveMode === wantMode) {
+    updateFrontBadges();
+    return;
+  }
+  if (useWC) startFrontWebCodecs(target);
+  else startFrontMJPEG(target);
+}
+
+function cycleFrontTransport() {
+  if (!wcHevcConfig) {
+    frontPref = 'mjpeg';
+    if (!window.isSecureContext && serverTlsPort) {
+      if (confirm(`Browser WebCodecs requires HTTPS.\nOpen https://${location.hostname}:${serverTlsPort}/ now?`)) {
+        location.href = `https://${location.hostname}:${serverTlsPort}/`;
+      }
+    }
+    updateFrontBadges();
+    return;
+  }
+  frontPref = frontPref === 'auto' ? 'mjpeg' : (frontPref === 'mjpeg' ? 'webcodecs' : 'auto');
+  if (activeTab === 'live' || activeTab === 'rc') ensureFrontStream(activeTab);
+  else updateFrontBadges();
+}
+
+// ---- Tab management & lazy stream mounting (0% idle CPU when not watching!) ----
 function setStreamsForTab(tab) {
+  if (tab === 'live' || tab === 'rc') {
+    ensureFrontStream(tab);
+  } else {
+    stopFrontStream();
+  }
   const imgs = document.querySelectorAll('img[data-stream]');
   imgs.forEach(img => {
     const panel = img.closest('.tab-panel');
@@ -664,6 +936,10 @@ function startSSE() {
 }
 
 function updateTopBar(s) {
+  if (s.tls_port && s.tls_port !== serverTlsPort) {
+    serverTlsPort = s.tls_port;
+    updateFrontBadges();
+  }
   if (s.desk_mode && !deskSwitching) syncDeskSelect(s.desk_mode);
   document.getElementById('p-state').textContent = s.control ? s.control.state : '--';
   document.getElementById('p-bat').textContent = s.pmu ? `${s.pmu.battery_v}V · ${s.pmu.battery_pct}% (${s.pmu.battery_ma}mA)` : '--';
@@ -690,7 +966,8 @@ function updateTopBar(s) {
       if (elH) elH.textContent = `${c.width||'-'}×${c.height||'-'} · ${c.fps} fps · ${(c.kbps/1000).toFixed(2)} Mbps`;
     }
     const cs = s.cam_status;
-    document.getElementById('m-front').innerHTML = `seq=<b>${s.cams.front.seq}</b>` +
+    const fSrc = s.front_source === 'main_60fps' ? '60fps FPV' : (s.front_source === 'head_10fps' ? '10fps Head' : (s.front_source || 'idle'));
+    document.getElementById('m-front').innerHTML = `src=<b>${fSrc}</b> · seq=<b>${s.cams.front.seq}</b>` +
       (cs ? ` · lux=<b>${cs.cam_lux}</b> · EIS=${cs.cam_eis?'ON':'OFF'}` : '');
     document.getElementById('m-left').innerHTML = `seq=<b>${s.cams.left.seq}</b> · ${s.cams.left.fps} fps`;
     document.getElementById('m-right').innerHTML = `seq=<b>${s.cams.right.seq}</b> · ${s.cams.right.fps} fps`;

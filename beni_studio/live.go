@@ -76,11 +76,17 @@ func (h *FrameHub) Update(jpg []byte, seq, ptsNS uint64, w, hh, rawBytes int) {
 	h.winF++
 	h.winB += rawBytes
 	if dt := now.Sub(h.winT).Seconds(); dt >= 1.0 {
-		h.fps = roundN(float64(h.winF)/dt, 1)
-		h.kbps = roundN(float64(h.winB)*8.0/(dt*1000.0), 1)
-		h.winT = now
-		h.winF = 0
-		h.winB = 0
+		if dt > 5.0 {
+			h.winT = now
+			h.winF = 1
+			h.winB = rawBytes
+		} else {
+			h.fps = roundN(float64(h.winF)/dt, 1)
+			h.kbps = roundN(float64(h.winB)*8.0/(dt*1000.0), 1)
+			h.winT = now
+			h.winF = 0
+			h.winB = 0
+		}
 	}
 	h.cond.Broadcast()
 	h.mu.Unlock()
@@ -148,34 +154,37 @@ type LiveEngine struct {
 	stereoFPS int
 	depthFPS  int
 	overlayHz int
+	tlsPort   string
 
-	front *FrameHub
-	left  *FrameHub
-	right *FrameHub
-	depth *FrameHub
+	front     *FrameHub
+	frontHevc *HevcHub
+	left      *FrameHub
+	right     *FrameHub
+	depth     *FrameHub
 
 	mem *PhysMemReader
 
-	mu         sync.RWMutex
-	pmu        *PmuData
-	camStatus  *CameraStatus
-	control    *ControlStatus
-	camIMU     *CameraIMU
-	robotPose  *RobotPose
-	targets    *TrackingTargets
-	keypoints  *PersonKeypoints
-	gesture    *TargetGesture
-	lastDepth  *DepthFrame
-	cpuTempC   float64
-	ddrTempC   float64
-	syncMs     float64
-	blackboxGB [2]float64 // [used, total]
-	internalGB [2]float64
-	deskMode   string
-	updatedAt  map[string]int64
-	ringsOK    map[string]bool
-	sseClients int32
-	ringGen    int64
+	mu          sync.RWMutex
+	pmu         *PmuData
+	camStatus   *CameraStatus
+	control     *ControlStatus
+	camIMU      *CameraIMU
+	robotPose   *RobotPose
+	targets     *TrackingTargets
+	keypoints   *PersonKeypoints
+	gesture     *TargetGesture
+	lastDepth   *DepthFrame
+	cpuTempC    float64
+	ddrTempC    float64
+	syncMs      float64
+	blackboxGB  [2]float64 // [used, total]
+	internalGB  [2]float64
+	deskMode    string
+	frontSource string
+	updatedAt   map[string]int64
+	ringsOK     map[string]bool
+	sseClients  int32
+	ringGen     int64
 
 	stopCh chan struct{}
 }
@@ -186,17 +195,19 @@ func NewLiveEngine(stereoFPS, depthFPS, overlayHz int) *LiveEngine {
 		log.Printf("[live] /dev/mem open failed (stereo cameras unavailable): %v", err)
 	}
 	return &LiveEngine{
-		stereoFPS: stereoFPS,
-		depthFPS:  depthFPS,
-		overlayHz: overlayHz,
-		front:     NewFrameHub(),
-		left:      NewFrameHub(),
-		right:     NewFrameHub(),
-		depth:     NewFrameHub(),
-		mem:       mem,
-		updatedAt: make(map[string]int64),
-		ringsOK:   make(map[string]bool),
-		stopCh:    make(chan struct{}),
+		stereoFPS:   stereoFPS,
+		depthFPS:    depthFPS,
+		overlayHz:   overlayHz,
+		front:       NewFrameHub(),
+		frontHevc:   NewHevcHub(),
+		left:        NewFrameHub(),
+		right:       NewFrameHub(),
+		depth:       NewFrameHub(),
+		mem:         mem,
+		frontSource: "idle",
+		updatedAt:   make(map[string]int64),
+		ringsOK:     make(map[string]bool),
+		stopCh:      make(chan struct{}),
 	}
 }
 
@@ -247,177 +258,489 @@ func (e *LiveEngine) setRingStatus(name string, ok bool) {
 	e.mu.Unlock()
 }
 
-// runFrontLoop decodes Front H.265 -> MJPEG via /usr/bin/ffmpeg ONLY when at least one viewer is active.
+func (e *LiveEngine) setFrontSource(src string) {
+	e.mu.Lock()
+	e.frontSource = src
+	e.mu.Unlock()
+}
+
+// seekLatestKeyframe scans backward from the current ring head ONLY to the most recent
+// HEVC IDR/CRA keyframe (never rewinding a full ring of stale backlog).
+// Returns seq-1 so the caller's `for ring.lastSeq < head { ring.lastSeq++ ... }` loop
+// reads the keyframe first. If no keyframe is currently in the ring, returns head
+// so we wait cleanly for the next live frame with zero stale backlog.
+func seekLatestKeyframe(ring *ShmRing, parseFn func([]byte) (*FrontH265Meta, bool), buf []byte) (uint64, []byte) {
+	head := ring.HeadSeq()
+	if head == 0 {
+		return 0, buf
+	}
+	minSeq := uint64(1)
+	if head >= uint64(ring.cap) {
+		minSeq = head - uint64(ring.cap) + 1
+	}
+	for seq := head; seq >= minSeq; seq-- {
+		p, ok := ring.ReadSeq(seq, buf)
+		if !ok {
+			if seq == 0 {
+				break
+			}
+			continue
+		}
+		buf = p
+		if fm, ok := parseFn(p); ok && IsHevcKeyFrame(fm.NAL) {
+			return seq - 1, buf
+		}
+		if seq == minSeq {
+			break
+		}
+	}
+	return head, buf
+}
+
+// mjpegTranscoder runs a single-threaded low-latency /md/bin/ffmpeg HEVC->MJPEG subprocess
+// on demand ONLY when MJPEG viewers are connected. WebCodecs WS viewers never spawn ffmpeg.
+type mjpegTranscoder struct {
+	hub     *FrameHub
+	cmd     *exec.Cmd
+	stdin   io.WriteCloser
+	feedCh  chan *HevcPacket
+	done    chan struct{}
+	stopCh  chan struct{}
+	stopOne sync.Once
+
+	metaMu  sync.Mutex
+	curSeq  uint64
+	curPts  uint64
+	curW    int
+	curH    int
+	curRaw  int
+	needKey bool
+}
+
+func startMjpegTranscoder(hub *FrameHub, initialKey *HevcPacket) (*mjpegTranscoder, error) {
+	ffBin := "/md/bin/ffmpeg"
+	if _, err := os.Stat(ffBin); err != nil {
+		ffBin = "ffmpeg"
+	}
+	// -threads 1 -thread_type slice eliminates ~1.0s libavcodec multi-thread frame reorder buffering
+	cmd := exec.Command(
+		ffBin,
+		"-hide_banner", "-loglevel", "error",
+		"-fflags", "nobuffer+discardcorrupt",
+		"-flags", "low_delay",
+		"-threads", "1", "-thread_type", "slice",
+		"-probesize", "32768", "-analyzeduration", "0",
+		"-f", "hevc", "-i", "pipe:0",
+		"-an", "-f", "image2pipe", "-vcodec", "mjpeg", "-q:v", "6", "pipe:1",
+	)
+	cmd.Env = append(cmd.Environ(), "LD_LIBRARY_PATH=/md/lib:/usr/hobot/lib")
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return nil, err
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		_ = stdin.Close()
+		return nil, err
+	}
+	if err := cmd.Start(); err != nil {
+		_ = stdin.Close()
+		return nil, err
+	}
+
+	t := &mjpegTranscoder{
+		hub:     hub,
+		cmd:     cmd,
+		stdin:   stdin,
+		feedCh:  make(chan *HevcPacket, 3),
+		done:    make(chan struct{}),
+		stopCh:  make(chan struct{}),
+		curW:    960,
+		curH:    720,
+		needKey: true,
+	}
+
+	// Stdout JPEG parser
+	go func() {
+		defer close(t.done)
+		var acc []byte
+		tmp := make([]byte, 65536)
+		for {
+			n, err := stdout.Read(tmp)
+			if n > 0 {
+				acc = append(acc, tmp[:n]...)
+				for {
+					soi := bytes.Index(acc, []byte{0xff, 0xd8})
+					if soi < 0 {
+						acc = acc[:0]
+						break
+					}
+					if soi > 0 {
+						acc = acc[soi:]
+					}
+					eoi := bytes.Index(acc[2:], []byte{0xff, 0xd9})
+					if eoi < 0 {
+						break
+					}
+					jpg := make([]byte, eoi+4)
+					copy(jpg, acc[:eoi+4])
+					acc = acc[eoi+4:]
+
+					t.metaMu.Lock()
+					s, p, w, hh, rl := t.curSeq, t.curPts, t.curW, t.curH, t.curRaw
+					t.metaMu.Unlock()
+					hub.Update(jpg, s, p, w, hh, rl)
+				}
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+
+	// Non-blocking stdin writer so slow MJPEG transcode never stalls WebCodecs WS fanout
+	go func() {
+		for {
+			select {
+			case <-t.stopCh:
+				return
+			case <-t.done:
+				return
+			case pkt := <-t.feedCh:
+				t.metaMu.Lock()
+				t.curSeq, t.curPts, t.curW, t.curH, t.curRaw = pkt.Seq, pkt.PtsUS*1000, pkt.W, pkt.H, len(pkt.NAL)
+				t.metaMu.Unlock()
+				if _, err := t.stdin.Write(pkt.NAL); err != nil {
+					t.Stop()
+					return
+				}
+			}
+		}
+	}()
+
+	if initialKey != nil {
+		t.Enqueue(initialKey)
+	}
+	return t, nil
+}
+
+func (t *mjpegTranscoder) Alive() bool {
+	if t == nil {
+		return false
+	}
+	select {
+	case <-t.done:
+		return false
+	case <-t.stopCh:
+		return false
+	default:
+		return true
+	}
+}
+
+func (t *mjpegTranscoder) Enqueue(pkt *HevcPacket) {
+	if !t.Alive() || pkt == nil {
+		return
+	}
+	t.metaMu.Lock()
+	need := t.needKey
+	t.metaMu.Unlock()
+	if need && !pkt.IsKey {
+		return
+	}
+	select {
+	case t.feedCh <- pkt:
+		if pkt.IsKey {
+			t.metaMu.Lock()
+			t.needKey = false
+			t.metaMu.Unlock()
+		}
+	default:
+		// Transcoder is behind (e.g. 60fps input on Cortex-A55): drain and resync on next keyframe
+		for {
+			select {
+			case <-t.feedCh:
+			default:
+				goto drained
+			}
+		}
+	drained:
+		if pkt.IsKey {
+			select {
+			case t.feedCh <- pkt:
+				t.metaMu.Lock()
+				t.needKey = false
+				t.metaMu.Unlock()
+			default:
+				t.metaMu.Lock()
+				t.needKey = true
+				t.metaMu.Unlock()
+			}
+		} else {
+			t.metaMu.Lock()
+			t.needKey = true
+			t.metaMu.Unlock()
+		}
+	}
+}
+
+func (t *mjpegTranscoder) Stop() {
+	if t == nil {
+		return
+	}
+	t.stopOne.Do(func() {
+		close(t.stopCh)
+		_ = t.stdin.Close()
+		if t.cmd.Process != nil {
+			_ = t.cmd.Process.Kill()
+		}
+		_ = t.cmd.Wait()
+		<-t.done
+	})
+}
+
+// runFrontLoop reads Front H.265 frames from SHM ONLY when at least one WebCodecs WS
+// or MJPEG viewer is connected. Auto-prefers 60fps /data/main/image_stream whenever active,
+// seamlessly falling back to always-on 10fps /data/image/head_front_encoded.
 func (e *LiveEngine) runFrontLoop() {
-	const ringPath = "/dev/shm/md_bus_v2__data_image_head__front__encoded"
-	var ring *ShmRing
+	const (
+		mainRingPath = "/dev/shm/md_bus_v2__data_main_image__stream"
+		headRingPath = "/dev/shm/md_bus_v2__data_image_head__front__encoded"
+	)
+	var mainRing, headRing *ShmRing
 	var myGen int64
 	buf := make([]byte, 0, 256*1024)
+
+	var ff *mjpegTranscoder
+	ffIdleSince := time.Time{}
+	ffRetryAfter := time.Time{}
+
+	activeSrc := ""
+	var mainLastHead uint64
+	var mainLastMove time.Time
+	var lastProbe time.Time
+	var cachedParams []byte
+	var synthPtsUS uint64
+
+	cleanupAll := func() {
+		if ff != nil {
+			ff.Stop()
+			ff = nil
+		}
+		if mainRing != nil {
+			mainRing.Close()
+			mainRing = nil
+		}
+		if headRing != nil {
+			headRing.Close()
+			headRing = nil
+		}
+	}
+	defer cleanupAll()
 
 	for {
 		select {
 		case <-e.stopCh:
-			if ring != nil {
-				ring.Close()
-			}
 			return
 		default:
 		}
+
 		if g := atomic.LoadInt64(&e.ringGen); g != myGen {
-			if ring != nil {
-				ring.Close()
-				ring = nil
+			if ff != nil {
+				ff.Stop()
+				ff = nil
 			}
+			if mainRing != nil {
+				mainRing.Close()
+				mainRing = nil
+			}
+			if headRing != nil {
+				headRing.Close()
+				headRing = nil
+			}
+			activeSrc = ""
+			cachedParams = nil
+			mainLastHead = 0
+			mainLastMove = time.Time{}
+			e.frontHevc.ClearLastKey()
 			myGen = g
 		}
 
-		if atomic.LoadInt32(&e.front.viewers) == 0 {
-			time.Sleep(150 * time.Millisecond)
+		mjpegV := atomic.LoadInt32(&e.front.viewers)
+		wsV := e.frontHevc.Viewers()
+
+		// Manage on-demand ffmpeg lifecycle (ONLY needed for MJPEG viewers)
+		if mjpegV == 0 {
+			if ff != nil {
+				if ffIdleSince.IsZero() {
+					ffIdleSince = time.Now()
+				} else if time.Since(ffIdleSince) > 3*time.Second {
+					ff.Stop()
+					ff = nil
+					ffIdleSince = time.Time{}
+				}
+			}
+		} else {
+			ffIdleSince = time.Time{}
+			if ff != nil && !ff.Alive() {
+				ff.Stop()
+				ff = nil
+			}
+			if ff == nil && time.Now().After(ffRetryAfter) {
+				var err error
+				ff, err = startMjpegTranscoder(e.front, e.frontHevc.LastKey())
+				if err != nil {
+					log.Printf("[front] failed to start ffmpeg: %v", err)
+					ffRetryAfter = time.Now().Add(2 * time.Second)
+				}
+			}
+		}
+
+		// Zero-CPU idle sleep when no viewers at all
+		if mjpegV == 0 && wsV == 0 {
+			if activeSrc != "" {
+				activeSrc = ""
+				e.setFrontSource("idle")
+			}
+			time.Sleep(120 * time.Millisecond)
 			continue
 		}
+
+		now := time.Now()
+		// Lazily open/re-probe missing SHM rings once per second
+		if now.Sub(lastProbe) >= time.Second {
+			lastProbe = now
+			if mainRing == nil {
+				if r := tryOpenRing(mainRingPath); r != nil {
+					mainRing = r
+					mainLastHead = r.HeadSeq()
+					mainLastMove = time.Time{}
+				}
+			}
+			if headRing == nil {
+				headRing = tryOpenRing(headRingPath)
+			}
+			e.setRingStatus("front", mainRing != nil || headRing != nil)
+			e.setRingStatus("front_main", mainRing != nil)
+		}
+
+		// Check whether 60fps main_image_stream is actively advancing
+		if mainRing != nil {
+			mh := mainRing.HeadSeq()
+			if mh != mainLastHead {
+				if mainLastHead != 0 {
+					mainLastMove = now
+				}
+				mainLastHead = mh
+			}
+		}
+
+		wantSrc := "head_10fps"
+		// Prefer 60fps main_image_stream whenever advancing for WebCodecs WS (0% X5 CPU).
+		// For MJPEG-only viewers (single-core Cortex-A55 ffmpeg ceiling is ~10fps),
+		// prefer steady 10fps head_front_encoded when available to avoid 60fps queue drops & IDR stalls.
+		mainActive := mainRing != nil && !mainLastMove.IsZero() && now.Sub(mainLastMove) < 650*time.Millisecond
+		if mainActive && (wsV > 0 || headRing == nil) {
+			wantSrc = "main_60fps"
+		} else if headRing == nil && mainRing != nil {
+			wantSrc = "main_60fps"
+		}
+
+		var ring *ShmRing
+		var parseFn func([]byte) (*FrontH265Meta, bool)
+		is60 := wantSrc == "main_60fps"
+		if is60 {
+			ring = mainRing
+			parseFn = ParseMainImageStream
+		} else {
+			ring = headRing
+			parseFn = ParseFrontH265
+		}
 		if ring == nil {
-			ring = tryOpenRing(ringPath)
-			e.setRingStatus("front", ring != nil)
-			if ring == nil {
-				time.Sleep(1 * time.Second)
+			time.Sleep(200 * time.Millisecond)
+			continue
+		}
+
+		// On startup or source switch, jump straight to the MOST RECENT keyframe (never full-ring rewind!)
+		if wantSrc != activeSrc {
+			activeSrc = wantSrc
+			cachedParams = nil
+			e.setFrontSource(activeSrc)
+			ring.lastSeq, buf = seekLatestKeyframe(ring, parseFn, buf)
+			if ff != nil {
+				ff.metaMu.Lock()
+				ff.needKey = true
+				ff.metaMu.Unlock()
+			}
+		}
+
+		head := ring.HeadSeq()
+		if head <= ring.lastSeq {
+			if is60 {
+				time.Sleep(3 * time.Millisecond)
+			} else {
+				time.Sleep(8 * time.Millisecond)
+			}
+			continue
+		}
+
+		// If we somehow fell behind by more than ring capacity, jump straight to latest IDR (no backlog dump!)
+		if head-ring.lastSeq > uint64(ring.cap) {
+			ring.lastSeq, buf = seekLatestKeyframe(ring, parseFn, buf)
+			if ring.lastSeq >= head {
 				continue
 			}
 		}
 
-		// Prefer /md/bin/ffmpeg (static build with hevc + mjpeg); fall back to PATH
-		ffBin := "/md/bin/ffmpeg"
-		if _, err := os.Stat(ffBin); err != nil {
-			ffBin = "ffmpeg"
-		}
-		cmd := exec.Command(
-			ffBin,
-			"-hide_banner", "-loglevel", "error",
-			"-fflags", "nobuffer+discardcorrupt",
-			"-flags", "low_delay",
-			"-probesize", "32768", "-analyzeduration", "0",
-			"-f", "hevc", "-i", "pipe:0",
-			"-an", "-f", "image2pipe", "-vcodec", "mjpeg", "-q:v", "6", "pipe:1",
-		)
-		cmd.Env = append(cmd.Environ(), "LD_LIBRARY_PATH=/md/lib:/usr/hobot/lib")
-		stdin, err1 := cmd.StdinPipe()
-		stdout, err2 := cmd.StdoutPipe()
-		if err1 != nil || err2 != nil || cmd.Start() != nil {
-			log.Printf("[front] failed to start ffmpeg: %v %v", err1, err2)
-			time.Sleep(2 * time.Second)
-			continue
-		}
-
-		var metaMu sync.Mutex
-		var curSeq, curPts uint64
-		curW, curH, curRaw := 960, 720, 0
-		ffDone := make(chan struct{})
-
-		go func() {
-			defer close(ffDone)
-			var acc []byte
-			tmp := make([]byte, 65536)
-			for {
-				n, err := stdout.Read(tmp)
-				if n > 0 {
-					acc = append(acc, tmp[:n]...)
-					for {
-						soi := bytes.Index(acc, []byte{0xff, 0xd8})
-						if soi < 0 {
-							acc = acc[:0]
-							break
-						}
-						if soi > 0 {
-							acc = acc[soi:]
-						}
-						eoi := bytes.Index(acc[2:], []byte{0xff, 0xd9})
-						if eoi < 0 {
-							break
-						}
-						jpg := make([]byte, eoi+4)
-						copy(jpg, acc[:eoi+4])
-						acc = acc[eoi+4:]
-
-						metaMu.Lock()
-						s, p, w, hh, rl := curSeq, curPts, curW, curH, curRaw
-						metaMu.Unlock()
-						e.front.Update(jpg, s, p, w, hh, rl)
-					}
-				}
-				if err != nil {
-					return
-				}
+		for ring.lastSeq < head {
+			ring.lastSeq++
+			p, ok := ring.ReadSeq(ring.lastSeq, buf)
+			if !ok {
+				continue
 			}
-		}()
-
-		// Rewind ring slightly so decoder catches the latest VPS/SPS/IDR keyframe fast
-		head := ring.HeadSeq()
-		if head > uint64(ring.cap) {
-			ring.lastSeq = head - uint64(ring.cap)
-		} else {
-			ring.lastSeq = 0
-		}
-
-		idleSince := time.Time{}
-		for {
-			select {
-			case <-e.stopCh:
-				_ = stdin.Close()
-				_ = cmd.Process.Kill()
-				<-ffDone
-				ring.Close()
-				return
-			case <-ffDone:
-				goto restartFF
-			default:
+			buf = p
+			fm, ok := parseFn(p)
+			if !ok || len(fm.NAL) < 5 {
+				continue
 			}
 
-			if atomic.LoadInt32(&e.front.viewers) == 0 {
-				if idleSince.IsZero() {
-					idleSince = time.Now()
-				} else if time.Since(idleSince) > 3*time.Second {
-					_ = stdin.Close()
-					_ = cmd.Process.Kill()
-					_ = cmd.Wait()
-					<-ffDone
-					goto restartFF
+			hasIRAP, hasParams := HevcNalInfo(fm.NAL)
+			nal := fm.NAL
+			if hasParams {
+				if ps := ExtractHevcParamSets(nal); len(ps) > 0 {
+					cachedParams = ps
 				}
+			} else if hasIRAP && len(cachedParams) > 0 {
+				// Guarantee VPS/SPS/PPS precede every IRAP so WebCodecs & ffmpeg always decode cleanly
+				combined := make([]byte, len(cachedParams)+len(nal))
+				copy(combined, cachedParams)
+				copy(combined[len(cachedParams):], nal)
+				nal = combined
+				hasParams = true
+			}
+
+			ptsUS := fm.PtsNS / 1000
+			if ptsUS == 0 {
+				step := uint64(100000)
+				if is60 {
+					step = 16667
+				}
+				synthPtsUS += step
+				ptsUS = synthPtsUS
 			} else {
-				idleSince = time.Time{}
+				synthPtsUS = ptsUS
+			}
+			w, hh := fm.Width, fm.Height
+			if w <= 0 || hh <= 0 {
+				w, hh = 960, 720
 			}
 
-			head := ring.HeadSeq()
-			if head > ring.lastSeq {
-				if head-ring.lastSeq > uint64(ring.cap) {
-					ring.lastSeq = head - uint64(ring.cap)
-				}
-				for ring.lastSeq < head {
-					ring.lastSeq++
-					p, ok := ring.ReadSeq(ring.lastSeq, buf)
-					if !ok {
-						continue
-					}
-					buf = p
-					fm, ok := ParseFrontH265(p)
-					if !ok {
-						continue
-					}
-					metaMu.Lock()
-					curSeq, curPts, curW, curH, curRaw = fm.Seq, fm.PtsNS, fm.Width, fm.Height, len(fm.NAL)
-					metaMu.Unlock()
-					if _, err := stdin.Write(fm.NAL); err != nil {
-						_ = stdin.Close()
-						_ = cmd.Process.Kill()
-						_ = cmd.Wait()
-						<-ffDone
-						goto restartFF
-					}
-				}
-			} else {
-				time.Sleep(8 * time.Millisecond)
+			pkt := BuildHevcPacket(nal, fm.Seq, ptsUS, w, hh, hasIRAP, is60, hasParams)
+			e.frontHevc.Publish(pkt)
+			if ff != nil {
+				ff.Enqueue(pkt)
 			}
 		}
-	restartFF:
-		_ = cmd.Wait()
 	}
 }
 
@@ -662,6 +985,7 @@ func (e *LiveEngine) runOverlayAndTelemLoop() {
 			// skip high-rate SHM polling (still refresh slow telemetry once per 5s).
 			hasClients := atomic.LoadInt32(&e.sseClients) > 0 ||
 				atomic.LoadInt32(&e.front.viewers) > 0 ||
+				e.frontHevc.Viewers() > 0 ||
 				atomic.LoadInt32(&e.left.viewers) > 0 ||
 				atomic.LoadInt32(&e.right.viewers) > 0 ||
 				atomic.LoadInt32(&e.depth.viewers) > 0
@@ -799,24 +1123,26 @@ func (e *LiveEngine) SnapshotState() map[string]any {
 		depthSummary = &cp
 	}
 	out := map[string]any{
-		"pmu":         e.pmu,
-		"cam_status":  e.camStatus,
-		"control":     e.control,
-		"camera_imu":  e.camIMU,
-		"robot_pose":  e.robotPose,
-		"targets":     e.targets,
-		"keypoints":   e.keypoints,
-		"gesture":     e.gesture,
-		"depth":       depthSummary,
-		"cpu_temp_c":  e.cpuTempC,
-		"ddr_temp_c":  e.ddrTempC,
-		"sync_ms":     e.syncMs,
-		"blackbox_gb": e.blackboxGB,
-		"internal_gb": e.internalGB,
-		"desk_mode":   e.deskMode,
-		"ages_s":      ages,
+		"pmu":          e.pmu,
+		"cam_status":   e.camStatus,
+		"control":      e.control,
+		"camera_imu":   e.camIMU,
+		"robot_pose":   e.robotPose,
+		"targets":      e.targets,
+		"keypoints":    e.keypoints,
+		"gesture":      e.gesture,
+		"depth":        depthSummary,
+		"cpu_temp_c":   e.cpuTempC,
+		"ddr_temp_c":   e.ddrTempC,
+		"sync_ms":      e.syncMs,
+		"blackbox_gb":  e.blackboxGB,
+		"internal_gb":  e.internalGB,
+		"desk_mode":    e.deskMode,
+		"front_source": e.frontSource,
+		"tls_port":     e.tlsPort,
+		"ages_s":       ages,
 		"cams": map[string]any{
-			"front": e.camMeta(e.front),
+			"front": e.frontCamMeta(),
 			"left":  e.camMeta(e.left),
 			"right": e.camMeta(e.right),
 			"depth": e.camMeta(e.depth),
@@ -824,6 +1150,24 @@ func (e *LiveEngine) SnapshotState() map[string]any {
 	}
 	e.mu.RUnlock()
 	return out
+}
+
+func (e *LiveEngine) frontCamMeta() map[string]any {
+	m := e.camMeta(e.front)
+	hw, hh, hseq, hfps, hkbps, hview := e.frontHevc.Stats()
+	mjView := atomic.LoadInt32(&e.front.viewers)
+	if hview > 0 || (mjView == 0 && hseq > 0) {
+		m["width"] = hw
+		m["height"] = hh
+		m["seq"] = hseq
+		m["fps"] = hfps
+		m["kbps"] = hkbps
+	}
+	m["viewers"] = mjView + hview
+	m["mjpeg_viewers"] = mjView
+	m["ws_viewers"] = hview
+	m["source"] = e.frontSource
+	return m
 }
 
 func (e *LiveEngine) camMeta(h *FrameHub) map[string]any {

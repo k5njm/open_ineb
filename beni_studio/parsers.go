@@ -210,13 +210,167 @@ func ParseFrontH265(p []byte) (*FrontH265Meta, bool) {
 	if nlen <= 0 || 0x40+nlen > len(p) {
 		return nil, false
 	}
+	w := int(binary.LittleEndian.Uint16(p[0x34:0x36]))
+	h := int(binary.LittleEndian.Uint16(p[0x36:0x38]))
+	if w == 0 || h == 0 {
+		w, h = 960, 720
+	}
 	return &FrontH265Meta{
 		Seq:    binary.LittleEndian.Uint64(p[0x08:0x10]),
 		PtsNS:  binary.LittleEndian.Uint64(p[0x10:0x18]),
-		Width:  int(binary.LittleEndian.Uint16(p[0x34:0x36])),
-		Height: int(binary.LittleEndian.Uint16(p[0x36:0x38])),
+		Width:  w,
+		Height: h,
 		NAL:    p[0x40 : 0x40+nlen],
 	}, true
+}
+
+func isAnnexBStart(b []byte) bool {
+	if len(b) >= 4 && b[0] == 0 && b[1] == 0 && b[2] == 0 && b[3] == 1 {
+		return true
+	}
+	if len(b) >= 3 && b[0] == 0 && b[1] == 0 && b[2] == 1 {
+		return true
+	}
+	return false
+}
+
+// ParseMainImageStream parses /dev/shm/md_bus_v2__data_main_image__stream (60 fps FPV HEVC ring).
+// Live-verified layout: u32 payload_len at offset 82 (0x52), raw HEVC Annex-B starts at len(p)-payload_len.
+func ParseMainImageStream(p []byte) (*FrontH265Meta, bool) {
+	if len(p) < 92 {
+		return nil, false
+	}
+	s82 := int(binary.LittleEndian.Uint32(p[82:86]))
+	nalOff := -1
+	if s82 >= 5 && s82 < len(p) {
+		cand := len(p) - s82
+		if isAnnexBStart(p[cand:]) {
+			nalOff = cand
+		}
+	}
+	if nalOff < 0 {
+		// Defensive fallback: scan header window [64..min(len-5, 512)] for Annex-B start code
+		lim := len(p) - 5
+		if lim > 512 {
+			lim = 512
+		}
+		for i := 64; i <= lim; i++ {
+			if p[i] == 0 && p[i+1] == 0 && p[i+2] == 0 && p[i+3] == 1 {
+				b := p[i+4]
+				nt := (b >> 1) & 0x3f
+				if (b&0x80) == 0 && nt <= 40 {
+					nalOff = i
+					break
+				}
+			}
+		}
+	}
+	if nalOff < 0 || nalOff >= len(p)-4 {
+		return nil, false
+	}
+	// MRF1 header ("MRF1" at +0x00): u32 frame seq at +0x0c, u64 hardware pts_ns at +0x2a
+	var seq, ptsNS uint64
+	if p[0] == 'M' && p[1] == 'R' && p[2] == 'F' && p[3] == '1' && len(p) >= 0x32 {
+		seq = uint64(binary.LittleEndian.Uint32(p[0x0c:0x10]))
+		ptsNS = binary.LittleEndian.Uint64(p[0x2a:0x32])
+	} else {
+		seq = uint64(binary.LittleEndian.Uint32(p[4:8]))
+		ptsNS = binary.LittleEndian.Uint64(p[16:24])
+	}
+	return &FrontH265Meta{
+		Seq:    seq,
+		PtsNS:  ptsNS,
+		Width:  960,
+		Height: 720,
+		NAL:    p[nalOff:],
+	}, true
+}
+
+// HevcNalInfo inspects an Annex-B HEVC access unit and reports whether it contains
+// an IRAP keyframe slice (IDR_W_RADL=19, IDR_N_LP=20, CRA=21) and/or parameter sets (VPS=32/SPS=33/PPS=34).
+func HevcNalInfo(nal []byte) (hasIRAP bool, hasParamSets bool) {
+	n := len(nal)
+	i := 0
+	for i+3 < n {
+		scLen := 0
+		if nal[i] == 0 && nal[i+1] == 0 {
+			if nal[i+2] == 1 {
+				scLen = 3
+			} else if i+4 < n && nal[i+2] == 0 && nal[i+3] == 1 {
+				scLen = 4
+			}
+		}
+		if scLen == 0 {
+			i++
+			continue
+		}
+		hdrIdx := i + scLen
+		if hdrIdx >= n {
+			break
+		}
+		nalType := (nal[hdrIdx] >> 1) & 0x3f
+		switch nalType {
+		case 19, 20, 21:
+			hasIRAP = true
+		case 32, 33, 34:
+			hasParamSets = true
+		}
+		if hasIRAP && hasParamSets {
+			return true, true
+		}
+		i = hdrIdx + 1
+	}
+	return hasIRAP, hasParamSets
+}
+
+// IsHevcKeyFrame returns true if nal contains an HEVC IDR/CRA random-access picture.
+func IsHevcKeyFrame(nal []byte) bool {
+	hasIRAP, _ := HevcNalInfo(nal)
+	return hasIRAP
+}
+
+// ExtractHevcParamSets returns concatenated Annex-B VPS(32)/SPS(33)/PPS(34) NALUs from nal, or nil if none.
+func ExtractHevcParamSets(nal []byte) []byte {
+	type span struct{ start, end int }
+	var starts []int
+	n := len(nal)
+	for i := 0; i+3 < n; {
+		if nal[i] == 0 && nal[i+1] == 0 {
+			if nal[i+2] == 1 {
+				starts = append(starts, i)
+				i += 3
+				continue
+			}
+			if i+4 < n && nal[i+2] == 0 && nal[i+3] == 1 {
+				starts = append(starts, i)
+				i += 4
+				continue
+			}
+		}
+		i++
+	}
+	if len(starts) == 0 {
+		return nil
+	}
+	var out []byte
+	for idx, s := range starts {
+		end := n
+		if idx+1 < len(starts) {
+			end = starts[idx+1]
+		}
+		hdrIdx := s + 3
+		if s+3 < n && nal[s+2] == 0 && nal[s+3] == 1 {
+			hdrIdx = s + 4
+		}
+		if hdrIdx >= end {
+			continue
+		}
+		nalType := (nal[hdrIdx] >> 1) & 0x3f
+		if nalType == 32 || nalType == 33 || nalType == 34 {
+			out = append(out, nal[s:end]...)
+		}
+	}
+	return out
 }
 
 func ParseStereoImageMeta(p []byte) (*StereoImageMeta, bool) {

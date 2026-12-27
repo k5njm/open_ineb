@@ -2,10 +2,12 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"embed"
 	"encoding/json"
 	"flag"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -25,6 +27,9 @@ func writeJSON(w http.ResponseWriter, v any) {
 
 func main() {
 	addr := flag.String("addr", ":8090", "HTTP listen address (e.g. :8090)")
+	tlsAddr := flag.String("tls-addr", ":8443", "Optional self-signed HTTPS listen address for WebCodecs Secure Context (empty to disable)")
+	tlsCert := flag.String("tls-cert", "/tmp/beni-studio-tls.crt", "Cached self-signed TLS cert path")
+	tlsKey := flag.String("tls-key", "/tmp/beni-studio-tls.key", "Cached self-signed TLS key path")
 	stereoFPS := flag.Int("stereo-fps", 8, "Stereo L/R target FPS when watched (1..20)")
 	depthFPS := flag.Int("depth-fps", 5, "Depth map target FPS (1..15)")
 	overlayHz := flag.Int("overlay-hz", 20, "HUD overlay ring polling rate in Hz")
@@ -57,8 +62,9 @@ func main() {
 		_, _ = w.Write(data)
 	})
 
-	// Live streams, snapshots & SSE telemetry
+	// Live streams, WebCodecs HEVC WebSocket, snapshots & SSE telemetry
 	mux.HandleFunc("/stream/front", live.front.ServeMJPEG)
+	mux.HandleFunc("/ws/front/hevc", live.frontHevc.ServeWS)
 	mux.HandleFunc("/stream/left", live.left.ServeMJPEG)
 	mux.HandleFunc("/stream/right", live.right.ServeMJPEG)
 	mux.HandleFunc("/stream/depth", live.depth.ServeMJPEG)
@@ -239,6 +245,41 @@ func main() {
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
+	var tlsSrv *http.Server
+	if *tlsAddr != "" {
+		cert, err := loadOrCreateSelfSignedCert(*tlsCert, *tlsKey)
+		if err != nil {
+			log.Printf("[beni-studio] TLS cert init failed (HTTPS disabled): %v", err)
+		} else {
+			if _, port, err := net.SplitHostPort(*tlsAddr); err == nil {
+				live.tlsPort = port
+			}
+			tlsSrv = &http.Server{
+				Addr:              *tlsAddr,
+				Handler:           mux,
+				ReadHeaderTimeout: 10 * time.Second,
+				TLSConfig: &tls.Config{
+					Certificates: []tls.Certificate{cert},
+					MinVersion:   tls.VersionTLS12,
+					NextProtos:   []string{"http/1.1"},
+				},
+				// Disable HTTP/2 so http.Hijacker WebSockets over wss:// work reliably on all browsers
+				TLSNextProto: make(map[string]func(*http.Server, *tls.Conn, http.Handler)),
+			}
+			go func() {
+				log.Printf("[beni-studio] listening on https://0.0.0.0%s (self-signed TLS for WebCodecs)", *tlsAddr)
+				ln, err := tls.Listen("tcp", *tlsAddr, tlsSrv.TLSConfig)
+				if err != nil {
+					log.Printf("[beni-studio] TLS listen failed: %v", err)
+					return
+				}
+				if err := tlsSrv.Serve(ln); err != nil && err != http.ErrServerClosed {
+					log.Printf("[beni-studio] TLS server error: %v", err)
+				}
+			}()
+		}
+	}
+
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 	go func() {
@@ -247,6 +288,9 @@ func main() {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
 		_ = srv.Shutdown(ctx)
+		if tlsSrv != nil {
+			_ = tlsSrv.Shutdown(ctx)
+		}
 	}()
 
 	log.Printf("[beni-studio] listening on http://0.0.0.0%s (stereo=%dfps depth=%dfps overlay=%dHz)", *addr, *stereoFPS, *depthFPS, *overlayHz)
