@@ -767,10 +767,10 @@ function startFrontWebCodecs(target) {
   if (cv) cv.style.display = 'block';
   const ctx = cv ? cv.getContext('2d', { alpha: false, desynchronized: true }) : null;
 
-  const fallback = (why) => {
+  const fallback = (why, disableWC = false) => {
     console.warn('[front-wc] falling back to MJPEG:', why);
     if (frontTarget === target && frontActiveMode === 'webcodecs') {
-      wcHevcConfig = null;
+      if (disableWC) wcHevcConfig = null;
       startFrontMJPEG(target);
     }
   };
@@ -802,7 +802,7 @@ function startFrontWebCodecs(target) {
     });
     frontDecoder.configure(wcHevcConfig);
   } catch (err) {
-    fallback(err.message || 'configure failed');
+    fallback(err.message || 'configure failed', true);
     return;
   }
 
@@ -1331,7 +1331,7 @@ async function loadSorties() {
   document.getElementById('btn-clean-fw').textContent = `Clean /blackbox/firmware cache (${d.firmware_cache_mb} MB)`;
   document.getElementById('sortie-count').textContent = `${(d.sorties||[]).length} sorties`;
   const list = document.getElementById('sortie-list');
-  list.innerHTML = '';
+  list.replaceChildren();
   for (const s of d.sorties || []) {
     const m = s.metadata || {};
     const div = document.createElement('div');
@@ -1339,23 +1339,61 @@ async function loadSorties() {
     const dur = m.duration || '--';
     const start = (m.sortie_start_timestamp || '').replace('T', ' ').slice(0, 19);
     const fw = (m.x5_version || '').match(/v\d+\.\d+\.\d+\.\d+/i)?.[0] || '';
-    div.innerHTML = `
-      <div class="sortie-top">
-        <b>${s.id}</b>
-        <div>
-          ${s.active ? '<span class="badge live">ACTIVE</span>' : ''}
-          ${s.hms_faults > 0 ? `<span class="badge warn">${s.hms_faults} faults</span>` : ''}
-          <span class="badge">${fmtBytes(s.size_bytes)}</span>
-        </div>
-      </div>
-      <div class="sortie-sub">${start || 'no metadata'} · dur=${dur} · ${fw} · ${(s.topic_logs||[]).length} logs · ${s.gesture_frames} gest</div>
-      <div class="rc-row" style="margin-top:3px">
-        <button class="btn good" onclick="event.stopPropagation();openSortie('${s.id}')">Replay</button>
-        <a class="btn" href="/api/sorties/${s.id}/download" onclick="event.stopPropagation()">.tar.gz</a>
-        <button class="btn" onclick="event.stopPropagation();browseSortieFiles('${s.id}')">Files</button>
-        ${s.active ? '' : `<button class="btn danger" onclick="event.stopPropagation();deleteSortie('${s.id}')">Del</button>`}
-      </div>`;
-    div.onclick = () => openSortie(s.id);
+
+    const top = document.createElement('div');
+    top.className = 'sortie-top';
+    const title = document.createElement('b');
+    title.textContent = s.id;
+    const badges = document.createElement('div');
+    if (s.active) {
+      const b = document.createElement('span');
+      b.className = 'badge live';
+      b.textContent = 'ACTIVE';
+      badges.appendChild(b);
+    }
+    if (s.hms_faults > 0) {
+      const b = document.createElement('span');
+      b.className = 'badge warn';
+      b.textContent = `${s.hms_faults} faults`;
+      badges.appendChild(b);
+    }
+    const sz = document.createElement('span');
+    sz.className = 'badge';
+    sz.textContent = fmtBytes(s.size_bytes);
+    badges.appendChild(sz);
+    top.append(title, badges);
+
+    const sub = document.createElement('div');
+    sub.className = 'sortie-sub';
+    sub.textContent = `${start || 'no metadata'} · dur=${dur} · ${fw} · ${(s.topic_logs||[]).length} logs · ${s.gesture_frames} gest`;
+
+    const actions = document.createElement('div');
+    actions.className = 'rc-row';
+    actions.style.marginTop = '3px';
+    const btnReplay = document.createElement('button');
+    btnReplay.className = 'btn good';
+    btnReplay.textContent = 'Replay';
+    btnReplay.addEventListener('click', (e) => { e.stopPropagation(); openSortie(s.id); });
+    const linkDl = document.createElement('a');
+    linkDl.className = 'btn';
+    linkDl.href = `/api/sorties/${encodeURIComponent(s.id)}/download`;
+    linkDl.textContent = '.tar.gz';
+    linkDl.addEventListener('click', (e) => e.stopPropagation());
+    const btnFiles = document.createElement('button');
+    btnFiles.className = 'btn';
+    btnFiles.textContent = 'Files';
+    btnFiles.addEventListener('click', (e) => { e.stopPropagation(); browseSortieFiles(s.id); });
+    actions.append(btnReplay, linkDl, btnFiles);
+    if (!s.active) {
+      const btnDel = document.createElement('button');
+      btnDel.className = 'btn danger';
+      btnDel.textContent = 'Del';
+      btnDel.addEventListener('click', (e) => { e.stopPropagation(); deleteSortie(s.id); });
+      actions.appendChild(btnDel);
+    }
+
+    div.append(top, sub, actions);
+    div.addEventListener('click', () => openSortie(s.id));
     list.appendChild(div);
   }
 }
@@ -1364,7 +1402,7 @@ async function openSortie(id) {
   currentSortie = id;
   document.getElementById('rp-title').textContent = `Replay: ${id}`;
   const dl = document.getElementById('rp-dl-btn');
-  dl.href = `/api/sorties/${id}/download`;
+  dl.href = `/api/sorties/${encodeURIComponent(id)}/download`;
   dl.style.display = 'inline-flex';
   await loadReplaySummary(id, '');
 }
@@ -1372,7 +1410,7 @@ async function openSortie(id) {
 async function loadReplaySummary(id, fileFilter) {
   stopReplayPlay();
   document.getElementById('bb-status').textContent = `Scanning ${id} ${fileFilter || '(all topic logs)'}…`;
-  const url = `/api/sorties/${id}/replay/summary` + (fileFilter ? `?file=${encodeURIComponent(fileFilter)}` : '');
+  const url = `/api/sorties/${encodeURIComponent(id)}/replay/summary` + (fileFilter ? `?file=${encodeURIComponent(fileFilter)}` : '');
   const r = await fetch(url);
   if (!r.ok) {
     document.getElementById('bb-status').textContent = 'Error: ' + await r.text();
@@ -1380,8 +1418,18 @@ async function loadReplaySummary(id, fileFilter) {
   }
   replayData = await r.json();
   const sel = document.getElementById('rp-file-sel');
-  sel.innerHTML = `<option value="">All (${(replayData.files||[]).length} files)</option>` +
-    (replayData.files||[]).map(f => `<option value="${f}" ${f===fileFilter?'selected':''}>${f}</option>`).join('');
+  sel.replaceChildren();
+  const allOpt = document.createElement('option');
+  allOpt.value = '';
+  allOpt.textContent = `All (${(replayData.files||[]).length} files)`;
+  sel.appendChild(allOpt);
+  for (const f of replayData.files || []) {
+    const opt = document.createElement('option');
+    opt.value = f;
+    opt.textContent = f;
+    if (f === fileFilter) opt.selected = true;
+    sel.appendChild(opt);
+  }
 
   const samples = replayData.samples || [];
   const scrub = document.getElementById('rp-scrub');
@@ -1474,18 +1522,26 @@ function toggleReplayPlay() {
 }
 
 async function browseSortieFiles(id) {
-  const r = await fetch(`/api/sorties/${id}/files`);
+  const r = await fetch(`/api/sorties/${encodeURIComponent(id)}/files`);
   const d = await r.json();
   const lines = (d.files||[]).map(f => `${fmtBytes(f.size).padStart(9)}  ${f.path}`).join('\n');
   document.getElementById('rp-log').textContent = `=== FILES IN ${id} ===\n` + lines;
-  document.getElementById('rp-files-links').innerHTML =
-    `<a class="btn" href="/api/sorties/${id}/file/manual_metadata.json" target="_blank">metadata.json</a> ` +
-    `<a class="btn" href="/api/sorties/${id}/file/hms/events.log" target="_blank">hms/events.log</a>`;
+  const links = document.getElementById('rp-files-links');
+  links.replaceChildren();
+  for (const [label, rel] of [['metadata.json', 'manual_metadata.json'], ['hms/events.log', 'hms/events.log']]) {
+    const a = document.createElement('a');
+    a.className = 'btn';
+    a.href = `/api/sorties/${encodeURIComponent(id)}/file/${rel}`;
+    a.target = '_blank';
+    a.rel = 'noopener';
+    a.textContent = label;
+    links.appendChild(a);
+  }
 }
 
 async function deleteSortie(id) {
   if (!confirm(`Permanently delete ${id}?`)) return;
-  const r = await fetch(`/api/sorties/${id}`, { method: 'DELETE' });
+  const r = await fetch(`/api/sorties/${encodeURIComponent(id)}`, { method: 'DELETE' });
   if (!r.ok) alert(await r.text());
   loadSorties();
 }
@@ -1503,31 +1559,69 @@ async function loadMedia() {
   const r = await fetch('/api/media');
   const d = await r.json();
   const vb = document.getElementById('voice-board');
-  vb.innerHTML = (d.voice_clips||[]).map(c =>
-    `<button class="btn" onclick="playAudio('voice','${c}')">${c.replace('.wav','')}</button>`
-  ).join('');
+  vb.replaceChildren();
+  for (const c of d.voice_clips || []) {
+    const btn = document.createElement('button');
+    btn.className = 'btn';
+    btn.textContent = c.replace('.wav', '');
+    btn.addEventListener('click', () => playAudio('voice', c));
+    vb.appendChild(btn);
+  }
 
   const grid = document.getElementById('media-grid');
-  grid.innerHTML = '';
+  grid.replaceChildren();
   for (const item of d.items || []) {
     const card = document.createElement('div');
     card.className = 'media-card';
-    const fileUrl = `/api/media/file/${item.area}/${encodeURIComponent(item.name)}`;
-    const prevUrl = item.preview_name ? `/api/media/file/${item.area}/${encodeURIComponent(item.preview_name)}` : fileUrl;
-    const thumbHtml = item.has_thumb
-      ? `<img src="/api/media/file/${item.area}/${encodeURIComponent(item.thumb_name)}" loading="lazy" />`
-      : (item.kind === 'audio' ? '🔊' : item.kind === 'video' ? '🎬' : '📄');
-    card.innerHTML = `
-      <div class="media-thumb" onclick="openPreview('${item.area}','${item.name}','${item.kind}','${prevUrl}','${fileUrl}')">${thumbHtml}</div>
-      <div class="media-info">
-        <div class="media-name">${item.name}</div>
-        <div class="media-meta">${item.area} · ${fmtBytes(item.size_bytes)} · ${item.mod_time}</div>
-        <div class="rc-row">
-          <a class="btn" href="${fileUrl}?download=1">Download</a>
-          ${item.kind === 'audio' ? `<button class="btn good" onclick="playAudio('${item.area}','${item.name}')">Play on Beni</button>` : ''}
-          <button class="btn danger" onclick="deleteMedia('${item.area}','${item.name}')">Del</button>
-        </div>
-      </div>`;
+    const areaEnc = encodeURIComponent(item.area);
+    const fileUrl = `/api/media/file/${areaEnc}/${encodeURIComponent(item.name)}`;
+    const prevUrl = item.preview_name ? `/api/media/file/${areaEnc}/${encodeURIComponent(item.preview_name)}` : fileUrl;
+
+    const thumb = document.createElement('div');
+    thumb.className = 'media-thumb';
+    if (item.has_thumb) {
+      const img = document.createElement('img');
+      img.src = `/api/media/file/${areaEnc}/${encodeURIComponent(item.thumb_name)}`;
+      img.loading = 'lazy';
+      thumb.appendChild(img);
+    } else {
+      thumb.textContent = item.kind === 'audio' ? '🔊' : item.kind === 'video' ? '🎬' : '📄';
+    }
+    thumb.addEventListener('click', () => openPreview(item.area, item.name, item.kind, prevUrl, fileUrl));
+
+    const info = document.createElement('div');
+    info.className = 'media-info';
+    const nameEl = document.createElement('div');
+    nameEl.className = 'media-name';
+    nameEl.textContent = item.name;
+    const metaEl = document.createElement('div');
+    metaEl.className = 'media-meta';
+    metaEl.textContent = `${item.area} · ${fmtBytes(item.size_bytes)} · ${item.mod_time}`;
+
+    const row = document.createElement('div');
+    row.className = 'rc-row';
+    const dlLink = document.createElement('a');
+    dlLink.className = 'btn';
+    dlLink.href = `${fileUrl}?download=1`;
+    dlLink.textContent = 'Download';
+    row.appendChild(dlLink);
+
+    if (item.kind === 'audio') {
+      const playBtn = document.createElement('button');
+      playBtn.className = 'btn good';
+      playBtn.textContent = 'Play on Beni';
+      playBtn.addEventListener('click', () => playAudio(item.area, item.name));
+      row.appendChild(playBtn);
+    }
+
+    const delBtn = document.createElement('button');
+    delBtn.className = 'btn danger';
+    delBtn.textContent = 'Del';
+    delBtn.addEventListener('click', () => deleteMedia(item.area, item.name));
+    row.appendChild(delBtn);
+
+    info.append(nameEl, metaEl, row);
+    card.append(thumb, info);
     grid.appendChild(card);
   }
 }
@@ -1537,19 +1631,34 @@ function openPreview(area, name, kind, prevUrl, fullUrl) {
   document.getElementById('modal-title').textContent = `${name} (${area})`;
   document.getElementById('modal-dl').href = fullUrl + '?download=1';
   const body = document.getElementById('modal-body');
+  body.replaceChildren();
   if (kind === 'video') {
-    body.innerHTML = `<video src="${prevUrl}" controls autoplay playsinline></video>`;
+    const v = document.createElement('video');
+    v.src = prevUrl;
+    v.controls = true;
+    v.autoplay = true;
+    v.playsInline = true;
+    body.appendChild(v);
   } else if (kind === 'photo') {
-    body.innerHTML = `<img src="${fullUrl}" />`;
+    const img = document.createElement('img');
+    img.src = fullUrl;
+    body.appendChild(img);
   } else if (kind === 'audio') {
-    body.innerHTML = `<audio src="${fullUrl}" controls autoplay style="width:100%"></audio>`;
+    const a = document.createElement('audio');
+    a.src = fullUrl;
+    a.controls = true;
+    a.autoplay = true;
+    a.style.width = '100%';
+    body.appendChild(a);
   } else {
-    body.innerHTML = `<p>Binary file — click Download Full.</p>`;
+    const p = document.createElement('p');
+    p.textContent = 'Binary file — click Download Full.';
+    body.appendChild(p);
   }
   dlg.showModal();
 }
 function closeModal() {
-  document.getElementById('modal-body').innerHTML = '';
+  document.getElementById('modal-body').replaceChildren();
   document.getElementById('media-modal').close();
 }
 
@@ -2093,25 +2202,56 @@ async function loadLedFiles() {
   if (!r.ok) return;
   const d = await r.json();
   const list = document.getElementById('led-file-list');
-  list.innerHTML = '';
+  list.replaceChildren();
   for (const f of d.files || []) {
     const div = document.createElement('div');
     div.className = 'sortie-item' + (ledCurrentFile === f.name ? ' selected' : '');
     const durS = (f.total_ms / 1000).toFixed(1);
-    const badge = f.is_stock_backup
-      ? '<span class="badge">STOCK BACKUP</span>'
-      : f.has_stock_backup
-        ? '<span class="badge warn">MODIFIED</span>'
-        : '<span class="badge live">CSV</span>';
-    div.innerHTML = `
-      <div class="sortie-top"><b>${f.name}</b>${badge}</div>
-      <div class="sortie-sub">${f.frame_count} frames · ${durS}s · ${fmtBytes(f.size_bytes)}</div>
-      <div class="rc-row" style="margin-top:3px">
-        <button class="btn good" onclick="event.stopPropagation();loadLedFile('${f.name}')">Load</button>
-        <button class="btn" title="Hot-load into md_sys native CSV player (0% studio CPU)" onclick="event.stopPropagation();ledApplyNative('${f.name}')">Native Play</button>
-        ${f.has_stock_backup ? `<button class="btn warn" onclick="event.stopPropagation();ledRestoreStock('${f.name}')">Restore</button>` : ''}
-      </div>`;
-    div.onclick = () => loadLedFile(f.name);
+
+    const top = document.createElement('div');
+    top.className = 'sortie-top';
+    const bName = document.createElement('b');
+    bName.textContent = f.name;
+    const badge = document.createElement('span');
+    if (f.is_stock_backup) {
+      badge.className = 'badge';
+      badge.textContent = 'STOCK BACKUP';
+    } else if (f.has_stock_backup) {
+      badge.className = 'badge warn';
+      badge.textContent = 'MODIFIED';
+    } else {
+      badge.className = 'badge live';
+      badge.textContent = 'CSV';
+    }
+    top.append(bName, badge);
+
+    const sub = document.createElement('div');
+    sub.className = 'sortie-sub';
+    sub.textContent = `${f.frame_count} frames · ${durS}s · ${fmtBytes(f.size_bytes)}`;
+
+    const row = document.createElement('div');
+    row.className = 'rc-row';
+    row.style.marginTop = '3px';
+    const btnLoad = document.createElement('button');
+    btnLoad.className = 'btn good';
+    btnLoad.textContent = 'Load';
+    btnLoad.addEventListener('click', (e) => { e.stopPropagation(); loadLedFile(f.name); });
+    const btnNative = document.createElement('button');
+    btnNative.className = 'btn';
+    btnNative.title = 'Hot-load into md_sys native CSV player (0% studio CPU)';
+    btnNative.textContent = 'Native Play';
+    btnNative.addEventListener('click', (e) => { e.stopPropagation(); ledApplyNative(f.name); });
+    row.append(btnLoad, btnNative);
+    if (f.has_stock_backup) {
+      const btnRestore = document.createElement('button');
+      btnRestore.className = 'btn warn';
+      btnRestore.textContent = 'Restore';
+      btnRestore.addEventListener('click', (e) => { e.stopPropagation(); ledRestoreStock(f.name); });
+      row.appendChild(btnRestore);
+    }
+
+    div.append(top, sub, row);
+    div.addEventListener('click', () => loadLedFile(f.name));
     list.appendChild(div);
   }
   document.getElementById('led-save-status').textContent = d.writable

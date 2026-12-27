@@ -1,9 +1,17 @@
 package main
 
 import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
 	"encoding/binary"
 	"encoding/hex"
+	"io"
 	"math"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -164,5 +172,78 @@ func TestDecodeTopicEnvelopeAndJPEG(t *testing.T) {
 	jpg := ExtractEmbeddedJPEG(gotPayload)
 	if len(jpg) != 6 || jpg[0] != 0xff || jpg[1] != 0xd8 {
 		t.Fatalf("embedded jpeg extraction failed: %x", jpg)
+	}
+}
+
+func TestDecodeTopicEnvelopeCorruptBit63VarintDoesNotPanic(t *testing.T) {
+	// Field 1 (wire type 2) with length having bit 63 set (would become negative when cast to int)
+	var corrupt []byte
+	corrupt = append(corrupt, 0x0a)
+	corrupt = binary.AppendUvarint(corrupt, uint64(math.MaxUint64))
+	corrupt = append(corrupt, "trailing"...)
+
+	topic, payload := decodeTopicEnvelope(corrupt)
+	if topic != "" || payload != nil {
+		t.Fatalf("expected empty return on corrupt varint, got topic=%q payload=%x", topic, payload)
+	}
+
+	// Truncated fixed64 / fixed32 wire types should also return safely
+	decodeTopicEnvelope([]byte{(1 << 3) | 1, 0x01, 0x02})
+	decodeTopicEnvelope([]byte{(1 << 3) | 5, 0x01})
+}
+
+func TestSortieDownloadTarGzSkipsSymlinks(t *testing.T) {
+	origRoot := blackboxLogRoot
+	tmpRoot := t.TempDir()
+	blackboxLogRoot = tmpRoot
+	t.Cleanup(func() { blackboxLogRoot = origRoot })
+
+	sortieDir := filepath.Join(tmpRoot, "sortie_0099")
+	if err := os.MkdirAll(filepath.Join(sortieDir, "hms"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sortieDir, "a_first.txt"), []byte("hello"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(sortieDir, "a_first.txt"), filepath.Join(sortieDir, "b_link.txt")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sortieDir, "hms", "z_after.log"), []byte("world-after-symlink"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/sorties/sortie_0099/download", nil)
+	handleSortieDownloadTarGz(rec, req, "sortie_0099")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d (%s)", rec.Code, rec.Body.String())
+	}
+
+	gr, err := gzip.NewReader(bytes.NewReader(rec.Body.Bytes()))
+	if err != nil {
+		t.Fatalf("invalid gzip output: %v", err)
+	}
+	defer gr.Close()
+	tr := tar.NewReader(gr)
+	got := make(map[string]string)
+	for {
+		hdr, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatalf("tar truncated or corrupt: %v", err)
+		}
+		data, err := io.ReadAll(tr)
+		if err != nil {
+			t.Fatalf("tar read error for %s: %v", hdr.Name, err)
+		}
+		got[hdr.Name] = string(data)
+	}
+	if got["sortie_0099/a_first.txt"] != "hello" || got["sortie_0099/hms/z_after.log"] != "world-after-symlink" {
+		t.Fatalf("missing regular files in tar: %+v", got)
+	}
+	if _, hasLink := got["sortie_0099/b_link.txt"]; hasLink {
+		t.Fatal("expected symlink to be skipped in tar")
 	}
 }

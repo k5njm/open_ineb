@@ -17,7 +17,7 @@ import (
 	"strings"
 )
 
-const blackboxLogRoot = "/blackbox/log"
+var blackboxLogRoot = "/blackbox/log"
 
 type SortieInfo struct {
 	ID            string         `json:"id"`
@@ -139,7 +139,7 @@ func handleSortieDownloadTarGz(w http.ResponseWriter, r *http.Request, id string
 	defer tw.Close()
 
 	_ = filepath.Walk(dir, func(path string, info os.FileInfo, err error) error {
-		if err != nil || info.IsDir() {
+		if err != nil || !info.Mode().IsRegular() {
 			return nil
 		}
 		// Skip the 14 MB x86_64 md_blackbox_viewer copy unless ?include_viewer=1
@@ -284,16 +284,20 @@ func decodeTopicEnvelope(buf []byte) (topic string, payload []byte) {
 		switch wt {
 		case 2:
 			ln, n2 := binary.Uvarint(buf[p:])
-			if n2 <= 0 || p+n2+int(ln) > len(buf) {
+			if n2 <= 0 {
 				return
 			}
 			p += n2
-			if fn == 1 {
-				topic = string(buf[p : p+int(ln)])
-			} else if fn == 2 {
-				payload = buf[p : p+int(ln)]
+			if ln > uint64(len(buf)-p) {
+				return
 			}
-			p += int(ln)
+			nln := int(ln)
+			if fn == 1 {
+				topic = string(buf[p : p+nln])
+			} else if fn == 2 {
+				payload = buf[p : p+nln]
+			}
+			p += nln
 		case 0:
 			_, n2 := binary.Uvarint(buf[p:])
 			if n2 <= 0 {
@@ -301,8 +305,14 @@ func decodeTopicEnvelope(buf []byte) (topic string, payload []byte) {
 			}
 			p += n2
 		case 1:
+			if len(buf)-p < 8 {
+				return
+			}
 			p += 8
 		case 5:
+			if len(buf)-p < 4 {
+				return
+			}
 			p += 4
 		default:
 			return

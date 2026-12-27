@@ -44,9 +44,13 @@ ensure_wifi() {
     if [ -n "${CH:-}" ] && [ -f "$SRC" ] && ! pgrep -f hostapd >/dev/null 2>&1; then
         HW_MODE="a"
         [ "$CH" -le 14 ] 2>/dev/null && HW_MODE="g"
-        grep -v '^ht_capab=' "$SRC" \
-            | sed -e "s/^channel=.*/channel=${CH}/" -e "s/^hw_mode=.*/hw_mode=${HW_MODE}/" \
-            > /tmp/hostapd_sync.conf
+        (
+            umask 077
+            rm -f /tmp/hostapd_sync.conf
+            grep -v '^ht_capab=' "$SRC" \
+                | sed -e "s/^channel=.*/channel=${CH}/" -e "s/^hw_mode=.*/hw_mode=${HW_MODE}/" \
+                > /tmp/hostapd_sync.conf
+        )
         chmod 600 /tmp/hostapd_sync.conf
         ip addr add 192.168.7.1/24 dev wlan1 2>/dev/null || true
         ip link set wlan1 up 2>/dev/null || true

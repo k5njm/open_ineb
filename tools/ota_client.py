@@ -370,14 +370,15 @@ class BeniOtaClient:
 
 
 def _detect_zip_version(zip_path: Path) -> str:
-    """Best-effort extraction of `version` from an outer OTA ZIP's `config` TOML."""
+    """Best-effort extraction of `version` from an outer OTA ZIP's manifest TOML."""
     try:
         with zipfile.ZipFile(zip_path, "r") as zf:
-            if "config" in zf.namelist():
-                cfg = zf.read("config").decode("utf-8", errors="ignore")
-                m = re.search(r'^\s*version\s*=\s*["\']([^"\']+)["\']', cfg, re.MULTILINE)
-                if m:
-                    return m.group(1)
+            for name in zf.namelist():
+                if name.endswith(".cfg.plain.unsign") or name.endswith(".toml") or name == "config":
+                    cfg = zf.read(name).decode("utf-8", errors="ignore")
+                    m = re.search(r'^\s*version\s*=\s*["\']([^"\']+)["\']', cfg, re.MULTILINE)
+                    if m:
+                        return m.group(1)
     except Exception:
         pass
     return "0.0.0.0"

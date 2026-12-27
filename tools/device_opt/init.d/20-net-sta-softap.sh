@@ -22,9 +22,13 @@ sync_softap_to_sta() {
     fi
 
     # Strip ht_capab so hostapd never fails on HT40- channels (e.g. 40, 48, 153, 161)
-    grep -v '^ht_capab=' "$SRC" \
-        | sed -e "s/^channel=.*/channel=${CH}/" -e "s/^hw_mode=.*/hw_mode=${HW_MODE}/" \
-        > /tmp/hostapd_sync.conf
+    (
+        umask 077
+        rm -f /tmp/hostapd_sync.conf
+        grep -v '^ht_capab=' "$SRC" \
+            | sed -e "s/^channel=.*/channel=${CH}/" -e "s/^hw_mode=.*/hw_mode=${HW_MODE}/" \
+            > /tmp/hostapd_sync.conf
+    )
     chmod 600 /tmp/hostapd_sync.conf
 
     killall hostapd 2>/dev/null || true
@@ -87,7 +91,11 @@ while [ $i -lt 30 ]; do
 done
 
 if [ -f /tmp/hostapd.conf ]; then
-    cp -a /tmp/hostapd.conf /tmp/hostapd.orig.conf
+    (
+        umask 077
+        rm -f /tmp/hostapd.orig.conf
+        cp /tmp/hostapd.conf /tmp/hostapd.orig.conf
+    )
     chmod 600 /tmp/hostapd.orig.conf
 fi
 

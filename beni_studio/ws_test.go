@@ -3,8 +3,13 @@ package main
 import (
 	"bytes"
 	"encoding/binary"
+	"net/http"
+	"net/http/httptest"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 )
 
 func makeAnnexBNAL(nalType byte, body []byte) []byte {
@@ -174,6 +179,29 @@ done:
 	if last == nil || last.Seq != 16 || !last.IsKey || last.Wire[0]&HevcFlagMain60FPS == 0 {
 		t.Fatalf("expected clean resync on keyframe 16, got %+v", last)
 	}
+
+	// ClearLastKey (used on idle & source switch) must clear cached keyframe and force existing clients to wait for a new keyframe
+	hub.ClearLastKey()
+	if hub.LastKey() != nil {
+		t.Fatal("expected LastKey() == nil after ClearLastKey")
+	}
+	// Delta from new source must be dropped until a fresh keyframe arrives
+	hub.Publish(BuildHevcPacket(makeAnnexBNAL(1, []byte{17}), 17, 17000, 960, 720, false, false, false))
+	select {
+	case p := <-c.ch:
+		t.Fatalf("expected delta after ClearLastKey to be skipped, got seq=%d", p.Seq)
+	default:
+	}
+	k18 := BuildHevcPacket(makeAnnexBNAL(19, []byte{18}), 18, 18000, 960, 720, true, false, true)
+	hub.Publish(k18)
+	select {
+	case p := <-c.ch:
+		if p.Seq != 18 || !p.IsKey {
+			t.Fatalf("expected new keyframe seq=18, got %+v", p)
+		}
+	default:
+		t.Fatal("expected client to receive new keyframe after ClearLastKey")
+	}
 }
 
 func TestSelfSignedTLSCertCreateAndReload(t *testing.T) {
@@ -190,5 +218,175 @@ func TestSelfSignedTLSCertCreateAndReload(t *testing.T) {
 	}
 	if !bytes.Equal(c1.Certificate[0], c2.Certificate[0]) {
 		t.Fatal("expected cached cert reuse on reload")
+	}
+}
+
+func TestCSRFProtectionAndWebSocketOriginCheck(t *testing.T) {
+	okHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	protected := csrfProtect(okHandler)
+
+	cases := []struct {
+		name       string
+		method     string
+		path       string
+		host       string
+		origin     string
+		fetchSite  string
+		ctype      string
+		wantStatus int
+	}{
+		{
+			name:       "cross-origin Origin blocked on RC engage",
+			method:     http.MethodPost,
+			path:       "/api/ctrl/engage",
+			host:       "192.168.7.1:8090",
+			origin:     "https://evil.example",
+			ctype:      "application/json",
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			name:       "null Origin blocked on estop",
+			method:     http.MethodPost,
+			path:       "/api/ctrl/estop",
+			host:       "192.168.7.1:8090",
+			origin:     "null",
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			name:       "Sec-Fetch-Site cross-site blocked on DELETE",
+			method:     http.MethodDelete,
+			path:       "/api/sorties/sortie_0001",
+			host:       "192.168.7.1:8090",
+			fetchSite:  "cross-site",
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			name:       "text/plain CORS-safelisted POST blocked on JSON endpoint",
+			method:     http.MethodPost,
+			path:       "/api/ctrl/engage",
+			host:       "192.168.7.1:8090",
+			origin:     "http://192.168.7.1:8090",
+			fetchSite:  "same-origin",
+			ctype:      "text/plain; charset=utf-8",
+			wantStatus: http.StatusUnsupportedMediaType,
+		},
+		{
+			name:       "same-origin JSON POST allowed",
+			method:     http.MethodPost,
+			path:       "/api/ctrl/engage",
+			host:       "192.168.7.1:8090",
+			origin:     "http://192.168.7.1:8090",
+			fetchSite:  "same-origin",
+			ctype:      "application/json; charset=utf-8",
+			wantStatus: http.StatusOK,
+		},
+		{
+			name:       "same-origin bodyless POST allowed",
+			method:     http.MethodPost,
+			path:       "/api/ctrl/estop",
+			host:       "192.168.7.1:8090",
+			origin:     "http://192.168.7.1:8090",
+			fetchSite:  "same-origin",
+			wantStatus: http.StatusOK,
+		},
+		{
+			name:       "same-origin multipart upload allowed",
+			method:     http.MethodPost,
+			path:       "/api/media/upload",
+			host:       "192.168.7.1:8090",
+			origin:     "http://192.168.7.1:8090",
+			fetchSite:  "same-origin",
+			ctype:      "multipart/form-data; boundary=abc",
+			wantStatus: http.StatusOK,
+		},
+		{
+			name:       "GET navigation allowed even with cross-site Sec-Fetch-Site",
+			method:     http.MethodGet,
+			path:       "/",
+			host:       "192.168.7.1:8090",
+			fetchSite:  "cross-site",
+			wantStatus: http.StatusOK,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(tc.method, "http://"+tc.host+tc.path, strings.NewReader("{}"))
+			req.Host = tc.host
+			if tc.origin != "" {
+				req.Header.Set("Origin", tc.origin)
+			}
+			if tc.fetchSite != "" {
+				req.Header.Set("Sec-Fetch-Site", tc.fetchSite)
+			}
+			if tc.ctype != "" {
+				req.Header.Set("Content-Type", tc.ctype)
+			}
+			rec := httptest.NewRecorder()
+			protected.ServeHTTP(rec, req)
+			if rec.Code != tc.wantStatus {
+				t.Fatalf("got status %d, want %d (body=%q)", rec.Code, tc.wantStatus, rec.Body.String())
+			}
+		})
+	}
+
+	// Verify WebSocket upgrade blocks cross-origin requests before hijacking
+	wsReq := httptest.NewRequest(http.MethodGet, "http://192.168.7.1:8090/ws/front/hevc", nil)
+	wsReq.Host = "192.168.7.1:8090"
+	wsReq.Header.Set("Upgrade", "websocket")
+	wsReq.Header.Set("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+	wsReq.Header.Set("Origin", "https://evil.example")
+	wsRec := httptest.NewRecorder()
+	if _, _, err := upgradeWebSocket(wsRec, wsReq); err == nil || wsRec.Code != http.StatusForbidden {
+		t.Fatalf("expected cross-origin WS upgrade to fail with 403, got code=%d err=%v", wsRec.Code, err)
+	}
+}
+
+func TestMjpegTranscoderStopRaceFree(t *testing.T) {
+	hub := NewFrameHub()
+	// Echo stdin to stdout with JPEG markers so both stdout reader and stdin writer are active
+	fakeJpg := []byte{0xff, 0xd8, 0x01, 0x02, 0x03, 0xff, 0xd9}
+	pkt := BuildHevcPacket(fakeJpg, 1, 1000, 960, 720, true, false, true)
+
+	tr, err := startMjpegTranscoderCmd(hub, exec.Command("cat"), pkt)
+	if err != nil {
+		t.Fatalf("startMjpegTranscoderCmd failed: %v", err)
+	}
+	for i := 0; i < 10; i++ {
+		tr.Enqueue(BuildHevcPacket(fakeJpg, uint64(i+2), uint64((i+2)*1000), 960, 720, true, false, true))
+	}
+	// Wait briefly for at least one frame to flow through cat -> hub
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for len(hub.Snapshot()) == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !bytes.Equal(hub.Snapshot(), fakeJpg) {
+		t.Fatalf("expected echoed JPEG frame, got %x", hub.Snapshot())
+	}
+	// Concurrent Stop calls must be race-free and respect StdoutPipe Wait ordering
+	done := make(chan struct{})
+	go func() {
+		tr.Stop()
+		close(done)
+	}()
+	tr.Stop()
+	<-done
+	if tr.Alive() {
+		t.Fatal("transcoder should not be alive after Stop")
+	}
+}
+
+func TestLiveEngineStartStopLifecycle(t *testing.T) {
+	eng := NewLiveEngine(8, 5, 20)
+	eng.Start()
+	time.Sleep(30 * time.Millisecond)
+	start := time.Now()
+	eng.Stop()
+	// Calling Stop twice must be safe
+	eng.Stop()
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("LiveEngine.Stop() took too long (%v); worker loops did not exit promptly", elapsed)
 	}
 }

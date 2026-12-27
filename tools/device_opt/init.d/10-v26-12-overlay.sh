@@ -31,6 +31,10 @@ while [ $i -lt 45 ]; do
     i=$((i + 1))
     sleep 1
 done
+if [ ! -f /run/lz100-mondo-apps-ready ]; then
+    log "ERROR: timed out waiting for /run/lz100-mondo-apps-ready; staying on stock rooted V26.11."
+    exit 1
+fi
 
 log "Activating V26.12 overlay..."
 if /blackbox/opt/bin/v26-12-overlay start --no-net; then

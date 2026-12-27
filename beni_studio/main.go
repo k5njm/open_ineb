@@ -7,8 +7,10 @@ import (
 	"encoding/json"
 	"flag"
 	"log"
+	"mime"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"strings"
@@ -23,6 +25,85 @@ func writeJSON(w http.ResponseWriter, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	_ = json.NewEncoder(w).Encode(v)
+}
+
+func normalizeOriginHost(scheme, host string) string {
+	h := strings.ToLower(strings.TrimSpace(host))
+	if scheme == "http" {
+		h = strings.TrimSuffix(h, ":80")
+	} else if scheme == "https" {
+		h = strings.TrimSuffix(h, ":443")
+	}
+	return h
+}
+
+// isSameOriginRequest blocks cross-site browser requests (CSRF / cross-site WebSockets)
+// by validating Sec-Fetch-Site, Origin, and Referer against r.Host.
+func isSameOriginRequest(r *http.Request) bool {
+	if sfs := strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")); sfs != "" {
+		if !strings.EqualFold(sfs, "same-origin") {
+			return false
+		}
+	}
+	reqHost := strings.ToLower(strings.TrimSpace(r.Host))
+	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+		u, err := url.Parse(origin)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return false
+		}
+		if normalizeOriginHost(u.Scheme, u.Host) != normalizeOriginHost(u.Scheme, reqHost) {
+			return false
+		}
+		return true
+	}
+	if ref := strings.TrimSpace(r.Header.Get("Referer")); ref != "" {
+		u, err := url.Parse(ref)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return false
+		}
+		if normalizeOriginHost(u.Scheme, u.Host) != normalizeOriginHost(u.Scheme, reqHost) {
+			return false
+		}
+	}
+	return true
+}
+
+func requiresJSONContentType(method, path string) bool {
+	if method != http.MethodPost && method != http.MethodPut {
+		return false
+	}
+	switch path {
+	case "/api/ctrl/engage",
+		"/api/ctrl/cmd",
+		"/api/system/desk-mode",
+		"/api/droid-voice/play",
+		"/api/leds/brightness",
+		"/api/leds/live",
+		"/api/leds/play",
+		"/api/leds/effect":
+		return true
+	}
+	return strings.HasPrefix(path, "/api/leds/file/")
+}
+
+func csrfProtect(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
+			if !isSameOriginRequest(r) {
+				http.Error(w, "cross-origin request forbidden", http.StatusForbidden)
+				return
+			}
+			if requiresJSONContentType(r.Method, r.URL.Path) {
+				mt, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+				if err != nil || !strings.EqualFold(mt, "application/json") {
+					http.Error(w, "Content-Type: application/json required", http.StatusUnsupportedMediaType)
+					return
+				}
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func main() {
@@ -208,12 +289,13 @@ func main() {
 		}
 		rc.HandleEStop(w, r)
 	})
+	restartCam := makeRestartCameraHandler(live)
 	mux.HandleFunc("/api/system/restart-camera", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			http.Error(w, "POST required", http.StatusMethodNotAllowed)
 			return
 		}
-		handleRestartCamera(w, r)
+		restartCam(w, r)
 	})
 	deskPost := makeDeskModePostHandler(rc, live)
 	mux.HandleFunc("/api/system/desk-mode", func(w http.ResponseWriter, r *http.Request) {
@@ -244,9 +326,11 @@ func main() {
 		leds.HandleFile(w, r, name)
 	})
 
+	handler := csrfProtect(mux)
+
 	srv := &http.Server{
 		Addr:              *addr,
-		Handler:           mux,
+		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
@@ -261,7 +345,7 @@ func main() {
 			}
 			tlsSrv = &http.Server{
 				Addr:              *tlsAddr,
-				Handler:           mux,
+				Handler:           handler,
 				ReadHeaderTimeout: 10 * time.Second,
 				TLSConfig: &tls.Config{
 					Certificates: []tls.Certificate{cert},
