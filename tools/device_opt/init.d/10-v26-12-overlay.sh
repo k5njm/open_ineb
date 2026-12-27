@@ -53,11 +53,10 @@ while [ $i -lt 30 ]; do
     sleep 0.1
 done
 
-# Step 3: Start V26.12 daemons in parallel (~8 s total) and verify health.
+# Step 3: Start V26.12 daemons in parallel (~6-8 s total) and verify health instantaneously.
 log "Launching V26.12 /md stack in parallel..."
 if /blackbox/opt/bin/v26-12-overlay start --no-net; then
-    sleep 2
-    RUNNING=$(/usr/bin/mdctl.sh status 2>/dev/null | grep -c "RUNNING" || true)
+    RUNNING=$(pgrep -f '^/md/bin/md_' 2>/dev/null | wc -l || true)
     if pidof md_sys >/dev/null 2>&1 && mount | grep -q "^/dev/loop.* on /md " && [ "${RUNNING:-0}" -ge 10 ]; then
         log "V26.12 overlay healthy (md_sys up, ${RUNNING} /md apps running)."
         exit 0

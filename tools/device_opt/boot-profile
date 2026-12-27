@@ -1,0 +1,36 @@
+#!/bin/sh
+# boot-profile — Zero-dependency boot timeline waterfall profiler for Beni (LZ110).
+# Shows /run/md_startup_timeline, per-process start times from /proc/<pid>/stat
+# (field 22, HZ=100), key Wi-Fi dmesg milestones, and /tmp/opt_init.log.
+
+echo "=== Uptime ==="
+awk '{printf "uptime=%.2fs idle=%.2fs\n", $1, $2}' /proc/uptime
+
+if [ -s /run/md_startup_timeline ]; then
+    echo ""
+    echo "=== Startup Milestones (/run/md_startup_timeline) ==="
+    cat /run/md_startup_timeline
+fi
+
+echo ""
+echo "=== Process Start Waterfall (seconds since kernel boot) ==="
+for p in /proc/[0-9]*; do
+    pid=${p#/proc/}
+    comm=$(cat "$p/comm" 2>/dev/null) || continue
+    st=$(awk '{print $22}' "$p/stat" 2>/dev/null) || continue
+    case "$comm" in
+        udevd|dbus-daemon|cam-service*|md_sshd|md_*|dnsmasq|wpa_supplicant|hostapd|udhcpc|unfsd)
+            awk -v s="$st" -v pid="$pid" -v c="$comm" 'BEGIN{printf "%6.2fs  pid=%-5s %s\n", s/100.0, pid, c}'
+            ;;
+    esac
+done | sort -n
+
+echo ""
+echo "=== Wi-Fi / SoftAP Kernel Milestones (dmesg) ==="
+dmesg 2>/dev/null | grep -E "New interface create|New md ap interface|AP started|AP Stopped" | tail -n 12
+
+if [ -s /tmp/opt_init.log ]; then
+    echo ""
+    echo "=== /tmp/opt_init.log ==="
+    cat /tmp/opt_init.log
+fi

@@ -130,17 +130,44 @@ start_overlay() {
         /etc/init.d/S98usb_host start >/dev/null 2>&1 || true
     fi
 
-    # Launch V26.12 apps in PARALLEL mode (matches stock S99md_app_startup.sh: ~8s vs ~72s serial!)
-    export MD_AUTOSTART_MODE=parallel
+    # Launch V26.12 apps in true parallel (matching stock S99md_app_startup.sh):
+    # NOTE: mdctl.sh autostart runs lz100-mondo-check when MONDO_PROFILE=1, and
+    # mdctl.sh start --all is serial. Fanning out mdctl.sh start <app> in parallel
+    # over /md/etc/.config/md_app_autostart.conf preserves exact CPU affinity,
+    # runtime IRQ layout (via md_control), and PID files without double-booting!
+    TIMELINE="/run/md_startup_timeline"
+    log_ts() {
+        printf '%s %s\n' "$(awk '{print $1}' /proc/uptime)" "$1" >> "$TIMELINE" 2>/dev/null || true
+    }
+    : > "$TIMELINE" 2>/dev/null || true
+    log_ts "v26_12_mount_done"
+
     export MD_APP_AUTOSTART_CONFIG=/md/etc/.config/md_app_autostart.conf
     export LOGLEVEL=2
 
+    log_ts "v26_12_md_sys_start"
     /usr/bin/mdctl.sh start md_sys >/dev/null 2>&1 || true
     wait_param_center || sleep 1
-    /usr/bin/mdctl.sh start --all >/dev/null 2>&1 || true
-    # Ensure V26.12 extras are up if not already in autostart conf
-    pidof md_admin >/dev/null 2>&1 || /usr/bin/mdctl.sh start md_admin >/dev/null 2>&1 || true
-    pidof md_open  >/dev/null 2>&1 || /usr/bin/mdctl.sh start md_open  >/dev/null 2>&1 || true
+    log_ts "v26_12_param_center_ready"
+
+    log_ts "v26_12_autostart_begin"
+    if [ -f "$MD_APP_AUTOSTART_CONFIG" ]; then
+        PIDS=""
+        while IFS= read -r app || [ -n "$app" ]; do
+            case "$app" in
+                ""|"#"*|"md_sys") continue ;;
+            esac
+            [ -x "/md/bin/$app" ] || continue
+            /usr/bin/mdctl.sh start "$app" >/dev/null 2>&1 &
+            PIDS="$PIDS $!"
+        done < "$MD_APP_AUTOSTART_CONFIG"
+        for p in $PIDS; do
+            wait "$p" 2>/dev/null || true
+        done
+    else
+        /usr/bin/mdctl.sh start --all >/dev/null 2>&1 || true
+    fi
+    log_ts "v26_12_autostart_done"
     ensure_net
     echo "[v26-12-overlay] ACTIVE! ($(head -n2 /etc/version | tail -n1))"
 }
