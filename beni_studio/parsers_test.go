@@ -80,11 +80,26 @@ func TestParseCameraIMULive(t *testing.T) {
 }
 
 func TestBuildCtrlCmdPacket(t *testing.T) {
-	pkt := BuildCtrlCmdPacket(7, 123456, CtrlCmdInput{
-		VelX: 0.5, VelY: -0.2, YawRate: 0.4, Height: 0.30, TargetState: 1, LocoProfile: 2,
+	pkt := BuildCtrlCmdPacket(7, 589787754192, 1798339200000000000, CtrlCmdInput{
+		VelX: 0.5, VelY: -0.2, YawRate: 0.4, Height: 0.30, TargetState: 3, LocoProfile: 0,
 	})
 	if len(pkt) != 144 {
 		t.Fatalf("expected 144 bytes, got %d", len(pkt))
+	}
+	if binary.LittleEndian.Uint32(pkt[4:8]) != 0x00000309 {
+		t.Fatalf("source_id mismatch: 0x%x", binary.LittleEndian.Uint32(pkt[4:8]))
+	}
+	if binary.LittleEndian.Uint32(pkt[8:12]) != 7 {
+		t.Fatalf("seq mismatch: %d", binary.LittleEndian.Uint32(pkt[8:12]))
+	}
+	if binary.LittleEndian.Uint64(pkt[16:24]) != 589787754192 || binary.LittleEndian.Uint64(pkt[0x78:0x80]) != 589787754192 {
+		t.Fatalf("monotonic ts mismatch at 0x10 / 0x78")
+	}
+	if binary.LittleEndian.Uint64(pkt[24:32]) != 1798339200000000000 {
+		t.Fatalf("realtime ts mismatch at 0x18")
+	}
+	if pkt[0x2d] != 0 {
+		t.Fatalf("expected horizontal_frame=0, got %d", pkt[0x2d])
 	}
 	if math.Abs(float64(rdF32(pkt, 0x30))-0.5) > 1e-5 {
 		t.Fatalf("vel_x mismatch")
@@ -92,8 +107,34 @@ func TestBuildCtrlCmdPacket(t *testing.T) {
 	if math.Abs(float64(rdF32(pkt, 0x5c))-0.30) > 1e-5 {
 		t.Fatalf("height mismatch")
 	}
-	if pkt[0x68] != 2 || pkt[0x6a] != 1 {
+	if pkt[0x68] != 0 || pkt[0x6a] != 3 {
 		t.Fatalf("profile/state mismatch: %d %d", pkt[0x68], pkt[0x6a])
+	}
+}
+
+func TestPackRcJoystickMatchesLiveStockCaptures(t *testing.T) {
+	// Exact stock neutral standing word from sortie_0046: 0x00820fbefa1f43e8
+	stand := PackRcJoystickWord(CtrlCmdInput{Height: 0.337, LocoProfile: 2, TargetState: 3})
+	if stand != 0x00820fbefa1f43e8 {
+		t.Fatalf("stand word=0x%016x want 0x00820fbefa1f43e8", stand)
+	}
+	// Exact stock neutral sitting/locked word from sortie_0048: 0x08820fbefa1f43e8
+	sit := PackRcJoystickWord(CtrlCmdInput{Height: 0.337, LocoProfile: 2, TargetState: 0})
+	if sit != 0x08820fbefa1f43e8 {
+		t.Fatalf("sit word=0x%016x want 0x08820fbefa1f43e8", sit)
+	}
+	// Verify full-forward + full-left-yaw signs & 56-byte wire frame
+	pkt := BuildRcJoystickPacket(9, 1111, 2222, CtrlCmdInput{
+		VelX: 1.0, YawRate: 1.0, Height: 0.337, LocoProfile: 1, TargetState: 3,
+	})
+	if len(pkt) != 56 {
+		t.Fatalf("expected 56-byte /cmd/rc/joystick packet, got %d", len(pkt))
+	}
+	w := binary.LittleEndian.Uint64(pkt[48:56])
+	ch0 := w & 0x7ff
+	ch1 := (w >> 11) & 0x7ff
+	if ch0 != 2000 || ch1 != 0 {
+		t.Fatalf("expected ch0=2000 (fwd) ch1=0 (left +yaw), got ch0=%d ch1=%d", ch0, ch1)
 	}
 }
 

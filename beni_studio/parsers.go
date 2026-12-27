@@ -4,6 +4,9 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math"
+	"syscall"
+	"time"
+	"unsafe"
 )
 
 var bodyStates = map[uint8]string{
@@ -726,7 +729,7 @@ func ExtractEmbeddedJPEG(p []byte) []byte {
 	return nil
 }
 
-// BuildCtrlCmdPacket builds a 144-byte /cmd/control/ctrl_cmd C struct payload.
+// BuildCtrlCmdPacket builds a stock-compatible 144-byte /cmd/control/ctrl_cmd C struct payload.
 type CtrlCmdInput struct {
 	VelX        float32 `json:"vel_x"`
 	VelY        float32 `json:"vel_y"`
@@ -739,23 +742,117 @@ type CtrlCmdInput struct {
 	LocoProfile uint8   `json:"loco_profile"`
 	ActionTrig  uint8   `json:"action_trigger"`
 	TargetState uint8   `json:"target_state"`
+	PauseFlag   bool    `json:"pause_flag"`
 	JumpHeight  float32 `json:"jump_height"`
 	JumpDist    float32 `json:"jump_distance"`
 }
 
-func BuildCtrlCmdPacket(seq uint32, tsNS uint64, c CtrlCmdInput) []byte {
-	buf := make([]byte, 144)
-	// Wire header (44 bytes matching live /cmd/control/ctrl_cmd capture)
+// ClockMonotonicNS returns Linux CLOCK_MONOTONIC_RAW nanoseconds (matching md_function_v2
+// clock_gettime(4) timestamps on Beni).
+func ClockMonotonicNS() uint64 {
+	var ts syscall.Timespec
+	const clockMonotonicRaw = 4
+	_, _, errno := syscall.Syscall(syscall.SYS_CLOCK_GETTIME, uintptr(clockMonotonicRaw), uintptr(unsafe.Pointer(&ts)), 0)
+	if errno != 0 {
+		return uint64(time.Now().UnixNano())
+	}
+	return uint64(ts.Sec)*1_000_000_000 + uint64(ts.Nsec)
+}
+
+func clampF64(v, lo, hi float64) float64 {
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
+}
+
+// PackRcJoystickWord packs Web RC inputs into the exact 64-bit /cmd/rc/joystick bitfield
+// decoded by md_function_v2 (verified from live blackbox captures and md_function_v2 disassembly):
+//
+//	[0..10]  ch0 forward     (0..2000, center 1000; >1000 forward)
+//	[11..21] ch1 yaw         (0..2000, center 1000; <1000 left/+yaw, >1000 right/-yaw)
+//	[22..32] ch2 gimbal_yaw  (0..2000, center 1000)
+//	[33..38] ch3 pitch       (0..62,   center 31)
+//	[39..44] ch4 roll        (0..62,   center 31)
+//	[45..49] ch5 height      (0..31,   stock standing mid=16)
+//	[50]     jump_trigger    (rising-edge 1)
+//	[51..53] nav_level       (0)
+//	[54..55] gear            (0=Slow, 1=Normal, 2=Sport)
+//	[56..57] jump_mode       (0)
+//	[58]     ispause         (1=paused/estop)
+//	[59]     islock          (0=Stand/Active, 1=Sit/Release)
+func PackRcJoystickWord(c CtrlCmdInput) uint64 {
+	ch0 := uint64(math.Round(1000.0 + clampF64(float64(c.VelX), -1.0, 1.0)*1000.0))
+	ch1 := uint64(math.Round(1000.0 - clampF64(float64(c.YawRate), -1.0, 1.0)*1000.0))
+	ch2 := uint64(math.Round(1000.0 + clampF64(float64(c.GimbalYaw), -1.0, 1.0)*1000.0))
+	ch3 := uint64(math.Round(31.0 + clampF64(float64(c.PitchAngle)/0.35, -1.0, 1.0)*31.0))
+	ch4 := uint64(math.Round(31.0 + clampF64(float64(c.RollAngle)/0.35, -1.0, 1.0)*31.0))
+
+	hNorm := 16.0 / 31.0
+	if c.Height > 0 {
+		hNorm = clampF64((float64(c.Height)-0.11)/(0.55-0.11), 0.0, 1.0)
+	}
+	ch5 := uint64(math.Round(hNorm * 31.0))
+
+	gear := uint64(c.LocoProfile)
+	if gear > 2 {
+		gear = 2
+	}
+
+	var w uint64
+	w |= (ch0 & 0x7ff) << 0
+	w |= (ch1 & 0x7ff) << 11
+	w |= (ch2 & 0x7ff) << 22
+	w |= (ch3 & 0x3f) << 33
+	w |= (ch4 & 0x3f) << 39
+	w |= (ch5 & 0x1f) << 45
+	if c.ActionTrig != 0 {
+		w |= 1 << 50
+	}
+	w |= (gear & 0x3) << 54
+	if c.PauseFlag {
+		w |= 1 << 58
+	}
+	if c.TargetState == 0 {
+		w |= 1 << 59 // islock=1 -> Sit / Release
+	}
+	return w
+}
+
+// BuildRcJoystickPacket builds a 56-byte (0x38) /cmd/rc/joystick wire frame consumed
+// by md_function_v2's native app joystick handler (zero arbitration conflict with md_control).
+func BuildRcJoystickPacket(seq uint32, monoNS, realNS uint64, c CtrlCmdInput) []byte {
+	buf := make([]byte, 56)
 	buf[0], buf[1], buf[2], buf[3] = 0x01, 0x02, 0x01, 0x00
-	binary.LittleEndian.PutUint32(buf[4:8], seq)
-	binary.LittleEndian.PutUint32(buf[12:16], 0x68)
-	binary.LittleEndian.PutUint64(buf[16:24], tsNS)
-	binary.LittleEndian.PutUint64(buf[24:32], tsNS)
-	binary.LittleEndian.PutUint64(buf[32:40], tsNS)
+	binary.LittleEndian.PutUint32(buf[4:8], 0x00000309)
+	binary.LittleEndian.PutUint32(buf[8:12], seq)
+	binary.LittleEndian.PutUint32(buf[12:16], 0x10) // 16-byte body [0x28..0x37]
+	binary.LittleEndian.PutUint64(buf[16:24], monoNS)
+	binary.LittleEndian.PutUint64(buf[24:32], realNS)
+	binary.LittleEndian.PutUint64(buf[32:40], realNS)
+	// [0x28..0x2f] reserved/zero
+	binary.LittleEndian.PutUint64(buf[48:56], PackRcJoystickWord(c))
+	return buf
+}
+
+// BuildCtrlCmdPacket builds a stock-exact 144-byte /cmd/control/ctrl_cmd payload.
+func BuildCtrlCmdPacket(seq uint32, monoNS, realNS uint64, c CtrlCmdInput) []byte {
+	buf := make([]byte, 144)
+	// Wire header (40 bytes matching live stock /cmd/control/ctrl_cmd capture)
+	buf[0], buf[1], buf[2], buf[3] = 0x01, 0x02, 0x01, 0x00
+	binary.LittleEndian.PutUint32(buf[4:8], 0x00000309) // source_id
+	binary.LittleEndian.PutUint32(buf[8:12], seq)       // seq
+	binary.LittleEndian.PutUint32(buf[12:16], 0x68)     // body_len = 104
+	binary.LittleEndian.PutUint64(buf[16:24], monoNS)   // CLOCK_MONOTONIC ns
+	binary.LittleEndian.PutUint64(buf[24:32], realNS)   // CLOCK_REALTIME ns
+	binary.LittleEndian.PutUint64(buf[32:40], realNS)   // CLOCK_REALTIME ns
 
 	// Data payload starts at 0x2c
 	buf[0x2c] = 1 // horizontal_mode = velocity
-	buf[0x2d] = 1 // horizontal_frame = body
+	buf[0x2d] = 0 // horizontal_frame = 0 (stock default)
 	binary.LittleEndian.PutUint32(buf[0x30:0x34], math.Float32bits(c.VelX))
 	binary.LittleEndian.PutUint32(buf[0x34:0x38], math.Float32bits(c.VelY))
 	buf[0x40] = 1 // yaw_mode = rate
@@ -776,6 +873,6 @@ func BuildCtrlCmdPacket(seq uint32, tsNS uint64, c CtrlCmdInput) []byte {
 	buf[0x6a] = c.TargetState
 	binary.LittleEndian.PutUint32(buf[0x6c:0x70], math.Float32bits(c.JumpHeight))
 	binary.LittleEndian.PutUint32(buf[0x70:0x74], math.Float32bits(c.JumpDist))
-	binary.LittleEndian.PutUint64(buf[0x74:0x7c], tsNS)
+	binary.LittleEndian.PutUint64(buf[0x78:0x80], monoNS) // timestamp_ns (CLOCK_MONOTONIC)
 	return buf
 }

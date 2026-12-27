@@ -313,8 +313,8 @@
         <canvas id="hud-rc"></canvas>
       </div>
       <div class="meta-bar">
-        <span id="rc-cmd-readout">DISARMED · Vx=0.00 Vy=0.00 Yaw=0.00</span>
-        <span style="color:var(--warn)">Deadman watchdog: 350ms</span>
+        <span id="rc-cmd-readout">DISARMED · Fwd=0.00 Yaw=0.00 H=0.34m</span>
+        <span style="color:var(--good)">via /cmd/rc/joystick (md_function_v2) · Deadman: 350ms</span>
       </div>
     </div>
 
@@ -341,19 +341,19 @@
           <span style="font-size:12px;color:var(--muted)">Posture:</span>
           <button id="btn-st-3" class="btn good" onclick="setTargetState(3)">Stand (Active)</button>
           <button id="btn-st-0" class="btn" onclick="setTargetState(0)">Sit / Release</button>
-          <button id="btn-st-4" class="btn" onclick="setTargetState(4)">Crouch</button>
+          <button class="btn" onclick="setCrouchHeight()">Crouch Low</button>
           <button class="btn warn" onclick="triggerJump()">Jump</button>
         </div>
         <div class="rc-row">
-          <span style="font-size:12px;color:var(--muted)">Profile:</span>
-          <button class="btn" onclick="rcState.loco_profile=0">Chill</button>
-          <button class="btn" onclick="rcState.loco_profile=1">Normal</button>
-          <button class="btn" onclick="rcState.loco_profile=2">Sport</button>
+          <span style="font-size:12px;color:var(--muted)">Gear:</span>
+          <button id="btn-gear-0" class="btn" onclick="setGear(0)">Slow</button>
+          <button id="btn-gear-1" class="btn good" onclick="setGear(1)">Normal</button>
+          <button id="btn-gear-2" class="btn" onclick="setGear(2)">Sport</button>
         </div>
         <div class="slider-row">
           <span>Height (m)</span>
-          <input type="range" id="sl-height" min="0.11" max="0.55" step="0.01" value="0.28" oninput="rcState.height=+this.value;document.getElementById('vl-height').textContent=this.value+'m'" />
-          <span id="vl-height">0.28m</span>
+          <input type="range" id="sl-height" min="0.11" max="0.55" step="0.01" value="0.34" oninput="rcState.height=+this.value;document.getElementById('vl-height').textContent=this.value+'m'" />
+          <span id="vl-height">0.34m</span>
         </div>
         <div class="slider-row">
           <span>Gimbal Pitch</span>
@@ -1140,16 +1140,27 @@ async function restartCamera() {
 let rcArmed = false;
 const rcState = {
   vel_x: 0, vel_y: 0, yaw_rate: 0, gimbal_yaw: 0, gimbal_pitch: 0,
-  height: 0.28, pitch_angle: 0, roll_angle: 0, loco_profile: 1,
+  height: 0.34, pitch_angle: 0, roll_angle: 0, loco_profile: 1,
   action_trigger: 0, target_state: 3, jump_height: 0.18, jump_distance: 0.0
 };
 const keysDown = new Set();
 
 function syncPostureButtons() {
-  for (const st of [3, 0, 4]) {
+  for (const st of [3, 0]) {
     const b = document.getElementById('btn-st-' + st);
     if (b) b.className = rcState.target_state === st ? (st === 0 ? 'btn warn' : 'btn good') : 'btn';
   }
+  for (const g of [0, 1, 2]) {
+    const b = document.getElementById('btn-gear-' + g);
+    if (b) b.className = rcState.loco_profile === g ? 'btn good' : 'btn';
+  }
+}
+
+function setGear(g) { rcState.loco_profile = g; syncPostureButtons(); }
+function setCrouchHeight() {
+  rcState.height = 0.11;
+  document.getElementById('sl-height').value = '0.11';
+  document.getElementById('vl-height').textContent = '0.11m';
 }
 
 async function toggleArm() {
@@ -1215,12 +1226,10 @@ window.addEventListener('blur', () => { keysDown.clear(); stickL = [0,0]; stickR
 setInterval(async () => {
   if (activeTab !== 'rc') return;
   let vx = -stickL[1], vy = -stickL[0], yaw = -stickR[0], gp = -stickR[1];
-  if (keysDown.has('w')) vx += 0.8;
-  if (keysDown.has('s')) vx -= 0.8;
-  if (keysDown.has('a')) vy += 0.6;
-  if (keysDown.has('d')) vy -= 0.6;
-  if (keysDown.has('q') || keysDown.has('arrowleft'))  yaw += 1.2;
-  if (keysDown.has('e') || keysDown.has('arrowright')) yaw -= 1.2;
+  if (keysDown.has('w')) vx += 0.85;
+  if (keysDown.has('s')) vx -= 0.85;
+  if (keysDown.has('a') || keysDown.has('q') || keysDown.has('arrowleft'))  yaw += 0.85;
+  if (keysDown.has('d') || keysDown.has('e') || keysDown.has('arrowright')) yaw -= 0.85;
 
   const gps = navigator.getGamepads ? navigator.getGamepads() : [];
   let gpName = 'none';
@@ -1230,20 +1239,21 @@ setInterval(async () => {
     const dz = v => Math.abs(v) < 0.12 ? 0 : v;
     vx  += -dz(g.axes[1] || 0);
     vy  += -dz(g.axes[0] || 0);
-    yaw += -dz(g.axes[2] || 0) * 1.5;
+    yaw += -dz(g.axes[2] || 0);
     if (Math.abs(dz(g.axes[3] || 0)) > 0) gp = -dz(g.axes[3]);
     break;
   }
-  document.getElementById('rc-gp-status').textContent = `Keyboard: WASD + Q/E · Gamepad: ${gpName}`;
+  document.getElementById('rc-gp-status').textContent = `Keyboard: W/S + A/D/Q/E/Arrows · Gamepad: ${gpName}`;
 
-  const scale = rcState.loco_profile === 2 ? 1.2 : rcState.loco_profile === 0 ? 0.5 : 0.85;
-  rcState.vel_x = Math.max(-1.5, Math.min(1.5, vx * scale));
-  rcState.vel_y = Math.max(-1.0, Math.min(1.0, vy * scale));
-  rcState.yaw_rate = Math.max(-2.0, Math.min(2.0, yaw));
+  // Normalized [-1, 1] stick inputs; md_function_v2 applies gear speed limits & smooth ramping
+  rcState.vel_x = Math.max(-1.0, Math.min(1.0, vx));
+  rcState.vel_y = Math.max(-1.0, Math.min(1.0, vy));
+  rcState.yaw_rate = Math.max(-1.0, Math.min(1.0, yaw));
+  rcState.gimbal_yaw = Math.max(-1.0, Math.min(1.0, vy));
   if (Math.abs(gp) > 0.05) rcState.gimbal_pitch = Math.max(-0.7, Math.min(0.7, gp * 0.6));
 
   document.getElementById('rc-cmd-readout').textContent =
-    `${rcArmed ? 'ARMED' : 'DISARMED'} · Vx=${rcState.vel_x.toFixed(2)} Vy=${rcState.vel_y.toFixed(2)} Yaw=${rcState.yaw_rate.toFixed(2)} H=${rcState.height.toFixed(2)}m St=${rcState.target_state}`;
+    `${rcArmed ? 'ARMED' : 'DISARMED'} · Fwd=${rcState.vel_x.toFixed(2)} Yaw=${rcState.yaw_rate.toFixed(2)} H=${rcState.height.toFixed(2)}m Gear=${rcState.loco_profile} ${rcState.target_state===0?'SIT':'STAND'}`;
 
   if (rcArmed) {
     try {
