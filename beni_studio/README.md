@@ -5,14 +5,15 @@ Self-hosted, zero-dependency static `aarch64` web application designed to run di
 ## Features
 
 1. **Live HUD (3 Cameras + Depth + Perception Overlays)**
-   - **Front Gimbal (`960×720` H.265 → MJPEG via on-demand `ffmpeg`), Stereo Left & Right (`640×480` Y8 via `/dev/mem`), Stereo Depth (`80×60` Turbo colormap).**
-   - Camera decoders and encoders run **strictly on-demand** while a browser tab is watching — 0% idle camera CPU when on other tabs or disconnected.
+   - **Front Gimbal (`960×720` zero-transcode WebCodecs HEVC over WebSocket `/ws/front/hevc` at up to 60 fps with 0% X5 decode CPU + automatic low-latency `-threads 1` MJPEG fallback), Stereo Left & Right (`640×480` Y8 via `/dev/mem`), Stereo Depth (`80×60` Turbo colormap).**
+   - Camera decoders and encoders run **strictly on-demand** while a browser tab is watching — 0% idle camera CPU when on other tabs, paused, in Standby UI, or disconnected.
    - Supports both **`V26.11`** (`hdr=0x180`) and **`V26.12+`** (`hdr=0x2c0`, read dynamically from ring header offset `0x38`) `md_bus_v2` shared-memory rings, opened strictly `O_RDONLY / PROT_READ`.
    - Toggleable live HTML5 Canvas HUD: IMU artificial horizon & compass heading tape, Body vs. Gimbal R/P/Y, 6-DoF VIO world pose, live person/target bounding boxes, 17-point COCO skeleton, and gesture/hand21 landmarks.
 
 2. **Web Remote Control**
-   - Dual virtual joysticks (touch/mouse) + keyboard (`WASD` + `Q/E`) + **HTML5 Gamepad API**.
-   - Explicit **ARM / DISARM**, big red **E-STOP / RELEASE**, posture (`Release`/`Stand`/`Crouch`/`Jump`), profile (`Chill`/`Normal`/`Sport`), height & body-lean sliders, and a **350 ms server-side deadman watchdog**.
+   - Dual virtual joysticks (touch/mouse) + keyboard (`WASD` + `Q/E`/Arrows) + **HTML5 Gamepad API**.
+   - Routes through `md_function_v2`'s native `/cmd/rc/joystick` input (56-byte frame, `islock`/`gear`/`height`/`jump`) so `md_function_v2` remains the single arbitrated producer of `/cmd/control/ctrl_cmd` with smooth ramping and 500 ms UWB remote arbitration.
+   - Explicit **ARM / DISARM**, big red **E-STOP / RELEASE**, posture (`Stand`/`Sit`/`Crouch Low`/`Jump`), gear (`Slow`/`Normal`/`Sport`), height & body-lean sliders, and a **350 ms server-side deadman watchdog**.
 
 3. **Blackbox Replay & Sortie Manager**
    - Browse all `/blackbox/log/sortie_*` sessions with metadata, size, HMS fault counts, and gesture frame counts.
@@ -38,6 +39,6 @@ make deploy            # cross-compiles static arm64 binary -> beni:/blackbox/op
 
 Launch on-demand on Beni:
 ```bash
-ssh beni '/blackbox/opt/bin/beni-studio --addr :8090'
+ssh beni '/blackbox/opt/bin/beni-studio --addr :8090 --tls-addr :8443'
 ```
-Then open **`http://<beni-ip>:8090`** in any browser on your local network (e.g., `http://192.168.7.1:8090` on Beni's AP or your robot's LAN IP).
+Then open **`https://<beni-ip>:8443`** for zero-transcode hardware WebCodecs (self-signed local cert) or **`http://<beni-ip>:8090`** for low-latency MJPEG in any browser on your local network (e.g., `192.168.7.1` on Beni's AP or your robot's LAN IP).
