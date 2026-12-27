@@ -30,7 +30,10 @@ type RemoteController struct {
 	jumpCooldownUntil time.Time
 	seq               uint32
 	proc              *exec.Cmd
+	procDone          chan struct{}
 	stdin             io.WriteCloser
+	cmdFactory        func() *exec.Cmd
+	stopGrace         time.Duration
 	stopCh            chan struct{}
 }
 
@@ -38,8 +41,9 @@ func NewRemoteController() *RemoteController {
 	rc := &RemoteController{
 		// Default TargetState=3 (islock=0 Stand/Active), Height=0.337 (stock mid ch5=16),
 		// LocoProfile=1 (Normal gear).
-		curCmd: CtrlCmdInput{Height: 0.337, LocoProfile: 1, TargetState: 3},
-		stopCh: make(chan struct{}),
+		curCmd:    CtrlCmdInput{Height: 0.337, LocoProfile: 1, TargetState: 3},
+		stopGrace: 250 * time.Millisecond,
+		stopCh:    make(chan struct{}),
 	}
 	go rc.loop()
 	return rc
@@ -49,7 +53,9 @@ func (rc *RemoteController) Stop() {
 	close(rc.stopCh)
 	rc.mu.Lock()
 	rc.engaged = false
-	rc.stopProcLocked()
+	rc.jumpHoldLeft = 0
+	rc.jumpHoldMode = 0
+	rc.stopProcLocked(rc.stopGrace)
 	rc.mu.Unlock()
 }
 
@@ -57,8 +63,13 @@ func (rc *RemoteController) ensureProcLocked() error {
 	if rc.proc != nil && rc.stdin != nil {
 		return nil
 	}
-	cmd := exec.Command("/md/bin/md_busmon", "topic", "publish", "-t", "/cmd/rc/joystick", "--stdin-hex", "--on-full", "drop")
-	cmd.Env = append(cmd.Environ(), "LD_LIBRARY_PATH=/md/lib:/usr/hobot/lib")
+	var cmd *exec.Cmd
+	if rc.cmdFactory != nil {
+		cmd = rc.cmdFactory()
+	} else {
+		cmd = exec.Command("/md/bin/md_busmon", "topic", "publish", "-t", "/cmd/rc/joystick", "--stdin-hex", "--on-full", "drop")
+		cmd.Env = append(cmd.Environ(), "LD_LIBRARY_PATH=/md/lib:/usr/hobot/lib")
+	}
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return err
@@ -67,28 +78,50 @@ func (rc *RemoteController) ensureProcLocked() error {
 		_ = stdin.Close()
 		return err
 	}
+	done := make(chan struct{})
 	rc.proc = cmd
+	rc.procDone = done
 	rc.stdin = stdin
-	go func(c *exec.Cmd) {
+	go func(c *exec.Cmd, d chan struct{}) {
 		_ = c.Wait()
+		close(d)
 		rc.mu.Lock()
 		if rc.proc == c {
 			rc.proc = nil
+			rc.procDone = nil
 			rc.stdin = nil
 		}
 		rc.mu.Unlock()
-	}(cmd)
+	}(cmd, done)
 	return nil
 }
 
-func (rc *RemoteController) stopProcLocked() {
+func (rc *RemoteController) stopProcLocked(grace time.Duration) {
 	if rc.stdin != nil {
 		_ = rc.stdin.Close()
 		rc.stdin = nil
 	}
-	if rc.proc != nil {
-		_ = rc.proc.Process.Kill()
-		rc.proc = nil
+	proc := rc.proc
+	done := rc.procDone
+	rc.proc = nil
+	rc.procDone = nil
+	if proc == nil {
+		return
+	}
+	if grace > 0 && done != nil {
+		timer := time.NewTimer(grace)
+		select {
+		case <-done:
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+	}
+	if proc.Process != nil {
+		_ = proc.Process.Kill()
+	}
+	if done != nil {
+		<-done
 	}
 }
 
@@ -101,7 +134,7 @@ func (rc *RemoteController) sendOnceLocked(c CtrlCmdInput) {
 	pkt := BuildRcJoystickPacket(rc.seq, ClockMonotonicNS(), uint64(time.Now().UnixNano()), c)
 	line := hex.EncodeToString(pkt) + "\n"
 	if _, err := io.WriteString(rc.stdin, line); err != nil {
-		rc.stopProcLocked()
+		rc.stopProcLocked(0)
 	}
 }
 
@@ -177,6 +210,10 @@ func (rc *RemoteController) HandleEngage(w http.ResponseWriter, r *http.Request)
 	rc.mu.Lock()
 	rc.engaged = body.Engaged
 	rc.lastBeat = time.Now()
+	rc.jumpHoldLeft = 0
+	rc.jumpHoldMode = 0
+	rc.curCmd.ActionTrig = 0
+	rc.curCmd.JumpMode = 0
 	if body.Engaged {
 		// Never engage with TargetState=0 (islock=1 sits Beni down) or paused
 		rc.curCmd.PauseFlag = false
@@ -190,11 +227,10 @@ func (rc *RemoteController) HandleEngage(w http.ResponseWriter, r *http.Request)
 		rc.curCmd.VelX = 0
 		rc.curCmd.VelY = 0
 		rc.curCmd.YawRate = 0
-		rc.curCmd.ActionTrig = 0
 		if rc.stdin != nil {
 			rc.sendOnceLocked(rc.curCmd)
 		}
-		rc.stopProcLocked()
+		rc.stopProcLocked(rc.stopGrace)
 	}
 	ts := rc.curCmd.TargetState
 	rc.mu.Unlock()
@@ -264,7 +300,7 @@ func (rc *RemoteController) HandleEStop(w http.ResponseWriter, r *http.Request) 
 		time.Sleep(15 * time.Millisecond)
 	}
 	rc.engaged = false
-	rc.stopProcLocked()
+	rc.stopProcLocked(rc.stopGrace)
 	rc.mu.Unlock()
 	writeJSON(w, map[string]any{"estop": true, "engaged": false})
 }
@@ -333,8 +369,15 @@ func makeDeskModePostHandler(rc *RemoteController, live *LiveEngine) http.Handle
 		if args[0] == "on" && rc != nil {
 			rc.mu.Lock()
 			rc.engaged = false
+			rc.jumpHoldLeft = 0
+			rc.jumpHoldMode = 0
 			rc.curCmd.VelX, rc.curCmd.VelY, rc.curCmd.YawRate = 0, 0, 0
-			rc.stopProcLocked()
+			rc.curCmd.ActionTrig = 0
+			rc.curCmd.JumpMode = 0
+			if rc.stdin != nil {
+				rc.sendOnceLocked(rc.curCmd)
+			}
+			rc.stopProcLocked(rc.stopGrace)
 			rc.mu.Unlock()
 		}
 

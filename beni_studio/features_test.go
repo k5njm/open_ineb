@@ -3,10 +3,17 @@ package main
 import (
 	"bytes"
 	"encoding/binary"
+	"encoding/hex"
 	"image"
 	"image/color"
 	"image/jpeg"
 	"math"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -163,4 +170,106 @@ func TestSdkRcJoystickUpperBitsAndJumpHoldCooldown(t *testing.T) {
 		t.Fatal("jump at 430ms should succeed")
 	}
 	rc.mu.Unlock()
+}
+
+func TestRemoteControllerDisarmAndEStopDrainAndResetJump(t *testing.T) {
+	dir := t.TempDir()
+	outFile := filepath.Join(dir, "rc_lines.txt")
+
+	rc := NewRemoteController()
+	defer rc.Stop()
+	// Simulate md_busmon startup latency (~40ms) before reading stdin to EOF
+	rc.cmdFactory = func() *exec.Cmd {
+		return exec.Command("sh", "-c", "sleep 0.04; cat >> \"$1\"", "sh", outFile)
+	}
+
+	// Arm RC, trigger a standing long jump, then immediately disarm mid-jump
+	req := httptest.NewRequest(http.MethodPost, "/api/ctrl/engage", strings.NewReader(`{"engaged":true}`))
+	rec := httptest.NewRecorder()
+	rc.HandleEngage(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("engage failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	rc.mu.Lock()
+	rc.curCmd.VelX = 0.8
+	if !rc.triggerJumpLocked(time.Now(), 1) {
+		rc.mu.Unlock()
+		t.Fatal("expected jump to trigger")
+	}
+	rc.sendOnceLocked(rc.curCmd) // ensure process is started
+	rc.mu.Unlock()
+
+	// Disarm must reset jumpHoldLeft/jumpHoldMode and let child drain final zero-vel line
+	req = httptest.NewRequest(http.MethodPost, "/api/ctrl/engage", strings.NewReader(`{"engaged":false}`))
+	rec = httptest.NewRecorder()
+	rc.HandleEngage(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("disarm failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	rc.mu.Lock()
+	if rc.jumpHoldLeft != 0 || rc.jumpHoldMode != 0 {
+		rc.mu.Unlock()
+		t.Fatalf("expected jump state cleared on disarm, got left=%d mode=%d", rc.jumpHoldLeft, rc.jumpHoldMode)
+	}
+	// Also confirm re-engaging clears any residual jump state
+	rc.jumpHoldLeft = 5
+	rc.jumpHoldMode = 1
+	rc.mu.Unlock()
+
+	req = httptest.NewRequest(http.MethodPost, "/api/ctrl/engage", strings.NewReader(`{"engaged":true}`))
+	rec = httptest.NewRecorder()
+	rc.HandleEngage(rec, req)
+	rc.mu.Lock()
+	if rc.jumpHoldLeft != 0 || rc.jumpHoldMode != 0 {
+		rc.mu.Unlock()
+		t.Fatalf("expected jump state cleared on engage, got left=%d mode=%d", rc.jumpHoldLeft, rc.jumpHoldMode)
+	}
+	rc.mu.Unlock()
+
+	// Disarm cleanly so no subprocess is left running before swapping cmdFactory
+	req = httptest.NewRequest(http.MethodPost, "/api/ctrl/engage", strings.NewReader(`{"engaged":false}`))
+	rec = httptest.NewRecorder()
+	rc.HandleEngage(rec, req)
+
+	raw, err := os.ReadFile(outFile)
+	if err != nil {
+		t.Fatalf("expected child process to drain stdin before exit: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	if len(lines) < 2 {
+		t.Fatalf("expected at least 2 drained lines (active + final zero-vel), got %d", len(lines))
+	}
+	lastPkt, err := hex.DecodeString(lines[len(lines)-1])
+	if err != nil || len(lastPkt) != 56 {
+		t.Fatalf("invalid final packet: len=%d err=%v", len(lastPkt), err)
+	}
+	word := binary.LittleEndian.Uint64(lastPkt[48:56])
+	ch0 := word & 0x7ff // VelX neutral == 1000
+	if ch0 != 1000 {
+		t.Fatalf("expected final disarm packet neutral ch0=1000, got %d", ch0)
+	}
+
+	// Verify E-STOP also drains all 3 stop frames when spawning a fresh process
+	estopFile := filepath.Join(dir, "estop_lines.txt")
+	rc.mu.Lock()
+	rc.cmdFactory = func() *exec.Cmd {
+		return exec.Command("sh", "-c", "sleep 0.05; cat > \"$1\"", "sh", estopFile)
+	}
+	rc.mu.Unlock()
+	req = httptest.NewRequest(http.MethodPost, "/api/ctrl/estop", nil)
+	rec = httptest.NewRecorder()
+	rc.HandleEStop(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("estop failed: %d", rec.Code)
+	}
+	eraw, err := os.ReadFile(estopFile)
+	if err != nil {
+		t.Fatalf("expected estop child to drain stdin: %v", err)
+	}
+	elines := strings.Split(strings.TrimSpace(string(eraw)), "\n")
+	if len(elines) != 3 {
+		t.Fatalf("expected 3 drained E-STOP packets, got %d", len(elines))
+	}
 }
