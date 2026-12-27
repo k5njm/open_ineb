@@ -131,7 +131,8 @@ class LedBus:
             self.proc.kill()
 
 
-def cmd_retint(src: Path, dst: Path, color: int) -> None:
+def cmd_retint(src: Path, dst: Path, color: int, brightness: float = 1.0) -> None:
+    color = scale_color(color, brightness)
     tr = (color >> 24) & 0xFF
     tg = (color >> 16) & 0xFF
     tb = (color >> 8) & 0xFF
@@ -160,8 +161,26 @@ def cmd_retint(src: Path, dst: Path, color: int) -> None:
     print(f"Re-tinted {len(out_lines)} frames from {src} -> {dst} (peak={color:08X})")
 
 
+def cmd_scale_csv(src: Path, dst: Path, factor: float) -> None:
+    out_lines: list[str] = []
+    for raw in src.read_text().splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        parts = line.split(",")
+        dur = parts[0]
+        pix = [f"{scale_color(int(h, 16), factor):08X}" for h in parts[1:]]
+        out_lines.append(dur + "," + ",".join(pix))
+    dst.write_text("\n".join(out_lines) + "\n")
+    print(f"Scaled {len(out_lines)} frames from {src} -> {dst} (factor={factor:.2f})")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Control Beni's 14 SK6812 RGBW eye LEDs.")
+    ap.add_argument(
+        "--brightness", "-b", type=float, default=1.0,
+        help="Global brightness multiplier (0.0..1.0, default 1.0)",
+    )
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     p_sol = sub.add_parser("solid", help="Hold a solid color across all 14 LEDs")
@@ -200,47 +219,70 @@ def main() -> int:
     p_rt.add_argument("dst", type=Path)
     p_rt.add_argument("color")
 
+    p_sc = sub.add_parser("scale", help="Scale brightness of an existing CSV animation")
+    p_sc.add_argument("src", type=Path)
+    p_sc.add_argument("dst", type=Path)
+    p_sc.add_argument("factor", type=float, help="Brightness scale (0.0..1.0)")
+
     p_eff = sub.add_parser("effect", help="Control md_sys native CSV effect engine (/cmd/led/effect_ctrl)")
     p_eff.add_argument("action", choices=("play", "stop", "pause", "resume"))
     p_eff.add_argument("path", nargs="?", default="/md/etc/led_daily.csv")
     p_eff.add_argument("loops", nargs="?", type=int, default=0, help="0 = infinite loop")
 
     args = ap.parse_args()
+    br = max(0.0, min(1.0, args.brightness))
     if args.cmd == "retint":
-        cmd_retint(args.src, args.dst, parse_color(args.color))
+        cmd_retint(args.src, args.dst, parse_color(args.color), brightness=br)
+        return 0
+    if args.cmd == "scale":
+        cmd_scale_csv(args.src, args.dst, args.factor)
         return 0
 
     if args.cmd == "effect":
         act_map = {"play": 0, "stop": 1, "pause": 2, "resume": 3}
-        now_ns = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
-        hdr40 = struct.pack("<IIIIQQQ", 0x00010201, 0x1B1A, 0, 136, now_ns, now_ns, now_ns)
-        path_b = (args.path.encode() if args.action == "play" else b"").ljust(128, b"\x00")[:128]
-        pkt = hdr40 + struct.pack("<IBBH", 0, act_map[args.action], args.loops & 0xFF, 0) + path_b
-        proc = subprocess.Popen(
-            ["/md/bin/md_busmon", "topic", "publish", "-t", "/cmd/led/effect_ctrl", "--stdin-hex", "--on-full", "drop"],
-            env={"LD_LIBRARY_PATH": "/md/lib:/usr/hobot/lib"},
-            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        )
-        assert proc.stdin is not None
-        proc.stdin.write((pkt.hex() + "\n").encode())
-        proc.stdin.flush()
-        time.sleep(0.15)
-        proc.stdin.close()
-        proc.wait(timeout=2)
+
+        def _send_eff(action_code: int, path_str: str, loops_val: int) -> None:
+            now_ns = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
+            hdr40 = struct.pack("<IIIIQQQ", 0x00010201, 0x1B1A, 0, 136, now_ns, now_ns, now_ns)
+            path_b = (path_str.encode() if action_code == 0 else b"").ljust(128, b"\x00")[:128]
+            pkt = hdr40 + struct.pack("<IBBH", 0, action_code, loops_val & 0xFF, 0) + path_b
+            proc = subprocess.Popen(
+                ["/md/bin/md_busmon", "topic", "publish", "-t", "/cmd/led/effect_ctrl", "--stdin-hex", "--on-full", "drop"],
+                env={"LD_LIBRARY_PATH": "/md/lib:/usr/hobot/lib"},
+                stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            assert proc.stdin is not None
+            proc.stdin.write((pkt.hex() + "\n").encode())
+            proc.stdin.flush()
+            time.sleep(0.15)
+            proc.stdin.close()
+            proc.wait(timeout=2)
+
+        # Hot-reload quirk: md_sys ignores play_csv(led_daily.csv, loops=0) while already in DAILY.
+        # Playing a 1-frame finite kick CSV forces DAILY to reload led_daily.csv fresh from disk.
+        if args.action == "play" and args.loops == 0 and Path(args.path).name == "led_daily.csv":
+            kick = Path("/md/etc/led_reload_kick.csv")
+            if not kick.exists():
+                kick.write_text("40," + ",".join(["00000000"] * 14) + "\n")
+            _send_eff(0, str(kick), 1)
+            print(f"Triggered DAILY hot-reload via {kick} -> {args.path}")
+            return 0
+
+        _send_eff(act_map[args.action], args.path, args.loops)
         print(f"Sent /cmd/led/effect_ctrl action={args.action} loops={args.loops} path={args.path if args.action == 'play' else ''}")
         return 0
 
     bus = LedBus()
     try:
         if args.cmd == "solid":
-            c = parse_color(args.color)
+            c = scale_color(parse_color(args.color), br)
             t0 = time.monotonic()
             while time.monotonic() - t0 < args.duration:
                 bus.send([c] * 14)
                 time.sleep(0.05)
         elif args.cmd == "eyes":
-            cl = parse_color(args.left)
-            cr = parse_color(args.right or args.left)
+            cl = scale_color(parse_color(args.left), br)
+            cr = scale_color(parse_color(args.right or args.left), br)
             leds = [0] * 14
             for i in (0, 1, 2, 4, 5, 6):
                 leds[i] = scale_color(cl, 0.16)
@@ -251,8 +293,8 @@ def main() -> int:
                 bus.send(leds)
                 time.sleep(0.05)
         elif args.cmd == "spin":
-            c = parse_color(args.color)
-            cc = parse_color(args.center)
+            c = scale_color(parse_color(args.color), br)
+            cc = scale_color(parse_color(args.center), br)
             ring = [6, 5, 4, 0, 1, 2]
             t0 = time.monotonic()
             k = 0
@@ -270,7 +312,7 @@ def main() -> int:
                 k += 1
                 time.sleep(0.075)
         elif args.cmd == "pulse":
-            c = parse_color(args.color)
+            c = scale_color(parse_color(args.color), br)
             t0 = time.monotonic()
             while True:
                 dt = time.monotonic() - t0
@@ -280,8 +322,8 @@ def main() -> int:
                 bus.send([scale_color(c, lvl)] * 14)
                 time.sleep(0.04)
         elif args.cmd == "scan":
-            cl = parse_color(args.left)
-            cr = parse_color(args.right)
+            cl = scale_color(parse_color(args.left), br)
+            cr = scale_color(parse_color(args.right), br)
             seq_idx = list(range(7)) + list(range(5, 0, -1))
             t0 = time.monotonic()
             k = 0
@@ -300,13 +342,13 @@ def main() -> int:
                 if not line:
                     continue
                 parts = line.split(",")
-                frames.append((max(0.01, int(parts[0]) / 1000.0), [int(h, 16) for h in parts[1:15]]))
+                frames.append((max(0.01, int(parts[0]) / 1000.0), [scale_color(int(h, 16), br) for h in parts[1:15]]))
             for _ in range(max(1, args.loops)):
                 for dur, leds in frames:
                     bus.send(leds)
                     time.sleep(dur)
         elif args.cmd == "set":
-            bus.send([parse_color(p) for p in args.pixels])
+            bus.send([scale_color(parse_color(p), br) for p in args.pixels])
     except KeyboardInterrupt:
         pass
     finally:

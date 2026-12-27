@@ -58,6 +58,20 @@ Carried as a byte stream over UCP **channel 3 (DDS, reliable)** and UCP **heartb
 
 ---
 
+## 2.5 Layer 2.5 — `MD-TS` End-to-End Transport Security & BLE Pairing
+
+App-level Zenoh commands and telemetry (e.g. `device/status/robot/status`, `device/status/pmu/osd_status`, `app/cmd/common/*`) are protected by **`MD-TS`**, statically verified from `md_netmanager` / `md_videotrans` in [`saphid/beni-lab`](https://github.com/saphid/beni-lab/tree/main/firmware):
+
+- **Key Provisioning (BLE GATT `0000fff0`, write `fff1`, notify `fff3`):**
+  - Frame layout: `0x55 | total_len | flags | cmd_type | payload | crc8(poly=0x2F, init=0x99)` (`flags=0x00` cleartext, `0x04` encrypted; `cmd_type=0x55` C→S, `0x56` S→C).
+  - Exchanges `PAIR_REQ` (`0x01`) / `PAIR_ACK` (`0x02`) / `PAIR_PENDING` (`0x03`, 30 s button-confirm window) to provision a static X25519 key pair, then runs an immediate BLE `MD-TS` handshake (`CHANNEL_BLE = 1`) to promote the key to `ACTIVE` (`state = 2`) for Zenoh.
+- **Session Crypto (`app/security/session` ↔ `device/security/session`):**
+  - Static-static **X25519** ECDH → **SHA-256** transcript (`"MD-TS-HS\0"`) → **HKDF-SHA256** (`"MD-TS-KEY\0"`) deriving directional `key_c2s` / `key_s2c` → **AES-256-GCM** (`"MD-TS-AAD\0"`, 12-byte counter nonce `00*8 || be32(counter)`).
+  - Outer Zenoh protobuf wrapper carries cleartext `ClientHello` (`0x04`) / `ServerHello` (`0x05`) in **field 5** (`0x2a`), and encrypted `ClientConfirm` (`0x06`) / `ServerConfirm` (`0x07`) plus business topics in **field 3 = 1** (`0x18 0x01`) + **field 4** (`0x22`).
+- **Plaintext Fallback:** Unpaired UCP sessions still carry video preview and direct joystick control, while protected `device/status/*` telemetry requires a paired `MD-TS` session.
+
+---
+
 ## 3. Layer 3 — Zenoh Topics & Protobuf OTA Control
 
 - **Client → Robot namespace:** `app/<topic>` (e.g. `app/cmd/ota/upgrade_control_req`)

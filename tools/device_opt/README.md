@@ -7,7 +7,8 @@ Hardware-verified, reversible utilities for a [Latchkey](https://github.com/a-bi
 | File | Install Path on Beni | Purpose |
 | :--- | :--- | :--- |
 | [`beni-soc.c`](beni-soc.c) | `/blackbox/opt/bin/beni-soc` | Zero-dep C battery telemetry reader (`/dev/shm/md_bus_v2__data_pmu_data`), auto-detects both `V26.11` (`hdr=0x180`) and `V26.12` (`hdr=0x2c0`). |
-| [`beni-led`](beni-led) | `/blackbox/opt/bin/beni-led` | Direct 14-pixel SK6812 RGBW eye LED controller (2-3-2 hex flower eyes: `solid`, `eyes`, `pulse`, `spin`, `scan`, `csv`, `retint`, and `md_sys` `/cmd/led/effect_ctrl`). |
+| [`beni-led`](beni-led) | `/blackbox/opt/bin/beni-led` | Direct 14-pixel SK6812 RGBW eye LED controller (2-3-2 hex flower eyes: `solid`, `eyes`, `pulse`, `spin`, `scan`, `csv`, `retint`, `scale`, global `--brightness`, and `md_sys` `/cmd/led/effect_ctrl` with `DAILY` hot-reload kick). |
+| [`beni-droid-voice`](beni-droid-voice) | `/blackbox/opt/bin/beni-droid-voice` | Zero-dep pure-Python Star Wars astromech voice synthesizer (21 styles × 3 personas: `astromech`, `bd1`, `chopper`; adapted from MIT `saphid/beni-lab`). Plays directly through live `md_audio` via `test_audio_file_player` or exports WAV (`--out`). |
 | [`a350-power`](a350-power) | `/blackbox/opt/bin/a350-power` | Standalone A350 camera SoC power control (`off\|on\|status`) via Mondo's exact `libmd_peripheral` GPIO sequence (`gpio498/362/467/466`). |
 | [`desk-mode`](desk-mode) | `/blackbox/opt/bin/desk-mode` | Low-power SSH-accessible standby (`on [--deep]\|off\|status`). Drops heavy `/md` daemons, switches CPU/BPU/GPU/DDR to `powersave`, optionally powers off A350 (`--deep`). |
 | [`join-wifi`](join-wifi) | `/blackbox/opt/bin/join-wifi` | Joins home Wi-Fi STA on `wlan0` using `/blackbox/opt/etc/wifi.conf` (`0600`). |
@@ -28,7 +29,8 @@ Hardware-verified, reversible utilities for a [Latchkey](https://github.com/a-bi
 2. **Copy utilities to Beni:**
    ```bash
    ssh beni 'mkdir -p /blackbox/opt/bin /blackbox/opt/etc /blackbox/opt/init.d /blackbox/overlays /blackbox/backups'
-   scp beni-soc tools/device_opt/a350-power tools/device_opt/desk-mode \
+   scp beni-soc tools/device_opt/beni-led tools/device_opt/beni-droid-voice \
+       tools/device_opt/a350-power tools/device_opt/desk-mode \
        tools/device_opt/join-wifi tools/device_opt/usb-net-gadget \
        tools/device_opt/v26-12-overlay beni:/blackbox/opt/bin/
    scp tools/device_opt/init.d/*.sh beni:/blackbox/opt/init.d/
