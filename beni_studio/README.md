@@ -23,6 +23,11 @@ Self-hosted, zero-dependency static `aarch64` web application designed to run di
    - Gallery of `/mnt/internal/DCIM/100MONDO` (with instant `.thm` thumbnails and inline `.lrv` preview / full `.mp4` Range streaming), `/mnt/internal/audio`, and `/mnt/internal/uploads`.
    - Drag-and-drop multi-file upload directly to `/mnt/internal/`, delete (including companion `.lrv`/`.thm`/`.origin.json`), and click-to-play speaker soundboard for uploaded `.wav` files and built-in `EN-US` voice prompts.
 
+5. **Eye LED Animation Studio**
+   - Visual 14-LED SK6812 RGBW faceplate (Viewer's Left Eye `0..6` & Right Eye `7..13`, diagonal bottom-right → top-left) with click/drag live painting, L↔R mirroring, RGB + Warm White (`W`) sliders, and whole-animation Re-Tint.
+   - Live hardware preview & playback via `/cmd/led/ctrl_oneway` (112-byte hex frames pushed via `md_busmon`), plus instant **Stop / Resume Idle Eyes**.
+   - Safe `/md/etc/led_*.csv` library with automatic `*_stock.csv` backup on first overwrite, write/delete protection on `*_stock.csv`, 1-click **Restore Stock**, timeline editor with RGBW tweening, and 8 procedural animation generators.
+
 ## Build, Deploy & Run (On-Demand)
 
 ```bash

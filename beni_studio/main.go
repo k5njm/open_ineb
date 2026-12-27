@@ -37,6 +37,9 @@ func main() {
 	rc := NewRemoteController()
 	defer rc.Stop()
 
+	leds := NewLedController(NewLedStore(ledDefaultDir))
+	defer leds.Stop()
+
 	mux := http.NewServeMux()
 
 	// Embedded single-page UI
@@ -212,6 +215,21 @@ func main() {
 		default:
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		}
+	})
+
+	// Eye LED Animation Editor, Safe CSV Store & Live /cmd/led/ctrl_oneway Controller
+	mux.HandleFunc("/api/leds/status", leds.HandleStatus)
+	mux.HandleFunc("/api/leds/files", leds.HandleFiles)
+	mux.HandleFunc("/api/leds/live", leds.HandleLiveHold)
+	mux.HandleFunc("/api/leds/play", leds.HandleLivePlay)
+	mux.HandleFunc("/api/leds/stop", leds.HandleStop)
+	mux.HandleFunc("/api/leds/restore/", func(w http.ResponseWriter, r *http.Request) {
+		name := strings.TrimPrefix(r.URL.Path, "/api/leds/restore/")
+		leds.HandleRestore(w, r, name)
+	})
+	mux.HandleFunc("/api/leds/file/", func(w http.ResponseWriter, r *http.Request) {
+		name := strings.TrimPrefix(r.URL.Path, "/api/leds/file/")
+		leds.HandleFile(w, r, name)
 	})
 
 	srv := &http.Server{

@@ -160,6 +160,13 @@
   .media-info { padding: 9px 10px; display: flex; flex-direction: column; gap: 6px; font-size: 12px; }
   .media-name { font-weight: 600; word-break: break-all; }
   .media-meta { font-family: ui-monospace, Menlo, monospace; font-size: 11px; color: var(--muted); }
+  /* Eye LEDs */
+  .led-layout { display: grid; grid-template-columns: 330px 1fr; gap: 12px; }
+  @media (max-width: 1080px) { .led-layout { grid-template-columns: 1fr; } }
+  .led-canvas-wrap { background: #05070b; display: flex; justify-content: center; padding: 14px; border-bottom: 1px solid var(--border); }
+  #led-face { width: 100%; max-width: 680px; height: 260px; cursor: pointer; touch-action: none; }
+  .swatch { width: 24px; height: 24px; border-radius: 5px; border: 1px solid #475569; cursor: pointer; display: inline-block; }
+  .swatch:hover { transform: scale(1.12); border-color: #fff; }
   dialog.modal {
     background: var(--card); color: var(--text); border: 1px solid var(--border);
     border-radius: 10px; padding: 12px; max-width: 92vw; width: 920px;
@@ -197,6 +204,7 @@
   <button data-tab="rc">Remote Control</button>
   <button data-tab="blackbox">Blackbox Replay &amp; Sorties</button>
   <button data-tab="media">Media &amp; Files</button>
+  <button data-tab="leds">Eye LEDs</button>
   <span class="spacer"></span>
   <div class="telem-strip">
     <span>Body R/P/Y <b id="t-body">--</b></span>
@@ -447,6 +455,117 @@
   <div class="media-grid" id="media-grid">Loading media…</div>
 </section>
 
+<!-- ================= TAB 5: EYE LED ANIMATIONS ================= -->
+<section id="tab-leds" class="tab-panel">
+  <div class="toolbar">
+    <button id="led-live-sync" class="btn" onclick="toggleLedLiveSync()">Live Sync to Beni: OFF</button>
+    <button class="btn good" onclick="ledPlayOnBeni(true)">Play on Beni (Loop)</button>
+    <button class="btn" onclick="ledPlayOnBeni(false)">Play Once</button>
+    <button class="btn danger" onclick="ledStopBeni()">Stop / Resume Idle Eyes</button>
+    <label style="margin-left:6px">Brightness
+      <input type="range" id="led-bright" min="0.1" max="1" step="0.05" value="1" style="width:90px" oninput="document.getElementById('led-bright-v').textContent=Math.round(this.value*100)+'%'" />
+      <span id="led-bright-v">100%</span>
+    </label>
+    <span style="flex:1"></span>
+    <span id="led-hw-badge" class="badge">HW: IDLE</span>
+  </div>
+
+  <div class="led-layout">
+    <!-- Left: Animation Library -->
+    <div class="card">
+      <div class="card-head">
+        <span class="name">Animations (`/md/etc/led_*.csv`)</span>
+        <button class="btn" onclick="loadLedFiles()">Refresh</button>
+      </div>
+      <div id="led-file-list" class="sortie-list">Loading…</div>
+    </div>
+
+    <!-- Right: Faceplate + Color Picker + Timeline + Generators -->
+    <div class="card">
+      <div class="card-head">
+        <span class="name" id="led-cur-title">Eye Faceplate (14× SK6812 RGBW)</span>
+        <div class="rc-row">
+          <label style="font-size:12px"><input type="checkbox" id="led-mirror" checked /> Mirror L↔R</label>
+          <button class="btn" onclick="ledFillFrame()">Fill Frame</button>
+          <button class="btn" onclick="ledClearFrame()">Clear</button>
+          <button class="btn" onclick="ledCopyPrev()">Copy Prev</button>
+        </div>
+      </div>
+
+      <div class="led-canvas-wrap">
+        <canvas id="led-face" width="680" height="260"></canvas>
+      </div>
+
+      <!-- RGBW Color Picker -->
+      <div style="padding:10px 12px;border-bottom:1px solid var(--border);display:flex;flex-wrap:wrap;gap:12px;align-items:center">
+        <input type="color" id="led-rgb-pick" value="#180600" style="width:42px;height:36px;border:none;background:none;cursor:pointer" oninput="onRgbPicker(this.value)" />
+        <div style="display:grid;grid-template-columns:repeat(4,125px);gap:8px;font-family:ui-monospace,Menlo,monospace;font-size:11px">
+          <label>R <span id="v-r">24</span><input type="range" id="c-r" min="0" max="255" value="24" style="width:100%" oninput="onSliders()" /></label>
+          <label>G <span id="v-g">6</span><input type="range" id="c-g" min="0" max="255" value="6" style="width:100%" oninput="onSliders()" /></label>
+          <label>B <span id="v-b">0</span><input type="range" id="c-b" min="0" max="255" value="0" style="width:100%" oninput="onSliders()" /></label>
+          <label style="color:var(--warn)">W (Warm) <span id="v-w">209</span><input type="range" id="c-w" min="0" max="255" value="209" style="width:100%" oninput="onSliders()" /></label>
+        </div>
+        <div style="display:flex;flex-direction:column;gap:5px">
+          <div style="font-family:ui-monospace,Menlo,monospace;font-size:12px">HEX: <b id="led-hex" style="color:var(--accent)">180600D1</b></div>
+          <div style="display:flex;gap:5px;align-items:center">
+            <span class="swatch" title="Warm White (180600D1)" style="background:#ffe2b8" onclick="setBrush(0x180600D1)"></span>
+            <span class="swatch" title="Pure Warm W (000000FF)" style="background:#ffdca8" onclick="setBrush(0x000000FF)"></span>
+            <span class="swatch" title="Stock Cyan (00C8FF18)" style="background:#00c8ff" onclick="setBrush(0x00C8FF18)"></span>
+            <span class="swatch" title="Amber (FF660040)" style="background:#ff7722" onclick="setBrush(0xFF660040)"></span>
+            <span class="swatch" title="Crimson (FF080800)" style="background:#ff1818" onclick="setBrush(0xFF080800)"></span>
+            <span class="swatch" title="Mint (10FF8020)" style="background:#20ff90" onclick="setBrush(0x10FF8020)"></span>
+            <span class="swatch" title="Violet (9910FF10)" style="background:#a030ff" onclick="setBrush(0x9910FF10)"></span>
+            <span class="swatch" title="Off (00000000)" style="background:#0b0e14" onclick="setBrush(0x00000000)"></span>
+          </div>
+        </div>
+      </div>
+
+      <!-- Timeline Controls -->
+      <div style="padding:10px 12px;border-bottom:1px solid var(--border);display:flex;flex-direction:column;gap:8px">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+          <button id="led-prev-play" class="btn good" onclick="toggleLedPreview()">Preview Play</button>
+          <input type="range" id="led-scrub" min="0" max="0" value="0" style="flex:1;min-width:160px" oninput="ledSelectFrame(+this.value)" />
+          <span id="led-frame-lbl" style="font-family:ui-monospace,Menlo,monospace;font-size:12px;min-width:130px;text-align:right">1 / 1 (20ms)</span>
+          <label style="font-size:12px">ms:<input type="number" id="led-dur" value="20" min="20" max="5000" step="10" style="width:66px;background:var(--card2);color:var(--text);border:1px solid var(--border);border-radius:5px;padding:3px 6px" onchange="ledSetDur(+this.value)" /></label>
+        </div>
+        <div class="rc-row">
+          <button class="btn" onclick="ledAddFrame(false)">+ Blank Frame</button>
+          <button class="btn" onclick="ledAddFrame(true)">+ Duplicate</button>
+          <button class="btn" onclick="ledInsertTween()">+ Tween 10</button>
+          <button class="btn danger" onclick="ledDeleteFrame()">Delete Frame</button>
+          <span style="flex:1"></span>
+          <button class="btn warn" onclick="ledRetintAll()" title="Re-tint every frame using current RGBW brush while preserving original luminance curve">Re-Tint All Frames</button>
+        </div>
+      </div>
+
+      <!-- Procedural Generators -->
+      <div style="padding:9px 12px;border-bottom:1px solid var(--border);display:flex;flex-wrap:wrap;gap:6px;align-items:center">
+        <span style="font-size:12px;color:var(--muted);margin-right:4px">Build Preset:</span>
+        <button class="btn" onclick="ledGen('breathe')">Breathe</button>
+        <button class="btn" onclick="ledGen('scanner')">KITT Scanner</button>
+        <button class="btn" onclick="ledGen('rainbow')">Rainbow Wave</button>
+        <button class="btn" onclick="ledGen('blink')">Double Blink</button>
+        <button class="btn" onclick="ledGen('heartbeat')">Heartbeat</button>
+        <button class="btn" onclick="ledGen('sparkle')">Sparkle</button>
+        <button class="btn" onclick="ledGen('candle')">Warm Candle</button>
+        <button class="btn" onclick="ledGen('police')">Police</button>
+      </div>
+
+      <!-- Safe Save / Restore Bar -->
+      <div class="meta-bar">
+        <div class="rc-row">
+          <span>File:</span>
+          <input type="text" id="led-save-name" value="led_custom.csv" style="width:200px;background:var(--card2);color:var(--text);border:1px solid var(--border);border-radius:5px;padding:4px 8px;font-family:ui-monospace,Menlo,monospace;font-size:12px" />
+          <button class="btn good" onclick="ledSaveCSV()">Save CSV</button>
+          <button class="btn warn" id="led-restore-btn" style="display:none" onclick="ledRestoreStock()">Restore Stock</button>
+          <button class="btn" onclick="ledDownloadCSV()">Export .csv</button>
+        </div>
+        <span id="led-save-status" style="color:var(--muted)">Stock backups (*_stock.csv) are write-protected.</span>
+      </div>
+    </div>
+  </div>
+</section>
+
 <dialog id="media-modal" class="modal">
   <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
     <b id="modal-title">Preview</b>
@@ -520,6 +639,7 @@ document.querySelectorAll('nav.tabs button').forEach(btn => {
     setStreamsForTab(activeTab);
     if (activeTab === 'blackbox') loadSorties();
     if (activeTab === 'media') loadMedia();
+    if (activeTab === 'leds') { loadLedFiles(); drawLedFace(); }
   });
 });
 
@@ -1163,6 +1283,500 @@ async function setDeskMode(mode) {
     sel.disabled = false;
     deskSwitching = false;
   }
+}
+
+// ---- TAB 5: EYE LED ANIMATIONS ----
+// Hardware: 14 SK6812 RGBW LEDs on two 7-LED diagonal strips:
+//   Viewer Left Eye = 0..6, Viewer Right Eye = 7..13
+//   bottom-right (0,7) -> center (3,10) -> top-left (6,13)
+let ledFrames = [{ ms: 20, leds: new Array(14).fill(0x180600D1) }];
+let ledIdx = 0;
+let ledCurrentFile = '';
+let ledHasBackup = false;
+let ledBrush = 0x180600D1;
+let ledLiveSync = false;
+let ledPrevTimer = null;
+let ledDragging = false;
+let ledLastPush = 0;
+
+function ledPixelCoords(w, h) {
+  const pts = [];
+  // Two tilted eye ellipses; each eye runs 0(bottom-right) -> 3(center) -> 6(top-left)
+  const centers = [w * 0.28, w * 0.72];
+  const cy = h * 0.52;
+  const dx = 22, dy = -20;
+  for (let eye = 0; eye < 2; eye++) {
+    for (let k = 0; k < 7; k++) {
+      const t = k - 3; // -3..+3 (0=bottom-right -> +dx,-dy; 6=top-left -> -dx,+dy)
+      pts.push({
+        idx: eye * 7 + k,
+        x: centers[eye] - t * dx,
+        y: cy + t * dy,
+        r: 17
+      });
+    }
+  }
+  return pts;
+}
+
+function rgbwToCss(v) {
+  const r = (v >>> 24) & 0xff, g = (v >>> 16) & 0xff, b = (v >>> 8) & 0xff, w = v & 0xff;
+  // Blend warm-white W (~2700K: 255, 222, 173) into display RGB
+  const dr = Math.min(255, Math.round(r + w * 1.00));
+  const dg = Math.min(255, Math.round(g + w * 0.87));
+  const db = Math.min(255, Math.round(b + w * 0.68));
+  const lum = Math.max(dr, dg, db) / 255;
+  return { css: `rgb(${dr},${dg},${db})`, lum };
+}
+
+function hex8(v) { return (v >>> 0).toString(16).toUpperCase().padStart(8, '0'); }
+
+function setBrush(v) {
+  ledBrush = v >>> 0;
+  const r = (ledBrush >>> 24) & 0xff, g = (ledBrush >>> 16) & 0xff, b = (ledBrush >>> 8) & 0xff, w = ledBrush & 0xff;
+  document.getElementById('c-r').value = r; document.getElementById('v-r').textContent = r;
+  document.getElementById('c-g').value = g; document.getElementById('v-g').textContent = g;
+  document.getElementById('c-b').value = b; document.getElementById('v-b').textContent = b;
+  document.getElementById('c-w').value = w; document.getElementById('v-w').textContent = w;
+  document.getElementById('led-rgb-pick').value = '#' + [r,g,b].map(x => x.toString(16).padStart(2,'0')).join('');
+  document.getElementById('led-hex').textContent = hex8(ledBrush);
+}
+
+function onSliders() {
+  const r = +document.getElementById('c-r').value;
+  const g = +document.getElementById('c-g').value;
+  const b = +document.getElementById('c-b').value;
+  const w = +document.getElementById('c-w').value;
+  setBrush(((r << 24) | (g << 16) | (b << 8) | w) >>> 0);
+}
+
+function onRgbPicker(hex) {
+  const r = parseInt(hex.slice(1,3), 16), g = parseInt(hex.slice(3,5), 16), b = parseInt(hex.slice(5,7), 16);
+  const w = +document.getElementById('c-w').value;
+  setBrush(((r << 24) | (g << 16) | (b << 8) | w) >>> 0);
+}
+
+function drawLedFace() {
+  const c = document.getElementById('led-face');
+  if (!c) return;
+  const ctx = c.getContext('2d');
+  const w = c.width, h = c.height;
+  ctx.fillStyle = '#05070b'; ctx.fillRect(0, 0, w, h);
+
+  // Subtle faceplate outlines
+  ctx.strokeStyle = '#1e293b'; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.roundRect(24, 18, w - 48, h - 36, 36); ctx.stroke();
+
+  ctx.fillStyle = '#64748b'; ctx.font = '600 11px ui-monospace, Menlo, monospace'; ctx.textAlign = 'center';
+  ctx.fillText("VIEWER'S LEFT EYE (LED 0→6, BR→TL)", w * 0.28, 38);
+  ctx.fillText("VIEWER'S RIGHT EYE (LED 7→13, BR→TL)", w * 0.72, 38);
+
+  const fr = ledFrames[ledIdx] || { ms: 20, leds: new Array(14).fill(0) };
+  const pts = ledPixelCoords(w, h);
+
+  // Connecting strip guide lines
+  ctx.strokeStyle = 'rgba(148,163,184,0.22)'; ctx.lineWidth = 4;
+  ctx.beginPath(); ctx.moveTo(pts[0].x, pts[0].y); ctx.lineTo(pts[6].x, pts[6].y); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(pts[7].x, pts[7].y); ctx.lineTo(pts[13].x, pts[13].y); ctx.stroke();
+
+  for (const p of pts) {
+    const val = fr.leds[p.idx] >>> 0;
+    const { css, lum } = rgbwToCss(val);
+    if (lum > 0.02) {
+      const grad = ctx.createRadialGradient(p.x, p.y, 4, p.x, p.y, p.r * 2.1);
+      grad.addColorStop(0, css);
+      grad.addColorStop(1, 'rgba(0,0,0,0)');
+      ctx.fillStyle = grad;
+      ctx.beginPath(); ctx.arc(p.x, p.y, p.r * 2.1, 0, Math.PI * 2); ctx.fill();
+    }
+    ctx.fillStyle = lum > 0.01 ? css : '#0f172a';
+    ctx.beginPath(); ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2); ctx.fill();
+    ctx.strokeStyle = lum > 0.2 ? '#ffffff88' : '#334155';
+    ctx.lineWidth = 1.6; ctx.stroke();
+
+    ctx.fillStyle = lum > 0.45 ? '#0b0e14' : '#94a3b8';
+    ctx.font = '700 11px ui-monospace, Menlo, monospace';
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.fillText(String(p.idx), p.x, p.y);
+  }
+}
+
+function paintLedAtEvent(ev) {
+  const c = document.getElementById('led-face');
+  const rect = c.getBoundingClientRect();
+  const mx = (ev.clientX - rect.left) * (c.width / rect.width);
+  const my = (ev.clientY - rect.top) * (c.height / rect.height);
+  const pts = ledPixelCoords(c.width, c.height);
+  const mirror = document.getElementById('led-mirror').checked;
+  let hit = false;
+  for (const p of pts) {
+    if (Math.hypot(mx - p.x, my - p.y) <= p.r + 5) {
+      ledFrames[ledIdx].leds[p.idx] = ledBrush;
+      if (mirror) {
+        const other = p.idx < 7 ? p.idx + 7 : p.idx - 7;
+        ledFrames[ledIdx].leds[other] = ledBrush;
+      }
+      hit = true;
+    }
+  }
+  if (hit) {
+    drawLedFace();
+    maybePushLiveFrame();
+  }
+}
+
+const ledFaceEl = document.getElementById('led-face');
+ledFaceEl.addEventListener('pointerdown', e => { ledDragging = true; ledFaceEl.setPointerCapture(e.pointerId); paintLedAtEvent(e); });
+ledFaceEl.addEventListener('pointermove', e => { if (ledDragging) paintLedAtEvent(e); });
+ledFaceEl.addEventListener('pointerup', () => { ledDragging = false; });
+ledFaceEl.addEventListener('pointercancel', () => { ledDragging = false; });
+
+function updateLedTimelineUI() {
+  const scrub = document.getElementById('led-scrub');
+  scrub.max = Math.max(0, ledFrames.length - 1);
+  scrub.value = ledIdx;
+  const fr = ledFrames[ledIdx] || { ms: 20, leds: new Array(14).fill(0) };
+  document.getElementById('led-dur').value = fr.ms;
+  const totS = (ledFrames.reduce((a, f) => a + f.ms, 0) / 1000).toFixed(2);
+  document.getElementById('led-frame-lbl').textContent = `${ledIdx + 1} / ${ledFrames.length} (${totS}s)`;
+  drawLedFace();
+}
+
+function ledSelectFrame(i) {
+  ledIdx = Math.max(0, Math.min(ledFrames.length - 1, i));
+  updateLedTimelineUI();
+  maybePushLiveFrame();
+}
+
+function ledSetDur(ms) {
+  if (!ledFrames[ledIdx]) return;
+  ledFrames[ledIdx].ms = Math.max(20, Math.min(5000, Math.round(ms) || 20));
+  updateLedTimelineUI();
+}
+
+function ledFillFrame() {
+  ledFrames[ledIdx].leds = new Array(14).fill(ledBrush);
+  drawLedFace(); maybePushLiveFrame();
+}
+function ledClearFrame() {
+  ledFrames[ledIdx].leds = new Array(14).fill(0);
+  drawLedFace(); maybePushLiveFrame();
+}
+function ledCopyPrev() {
+  if (ledIdx > 0) {
+    ledFrames[ledIdx].leds = ledFrames[ledIdx - 1].leds.slice();
+    drawLedFace(); maybePushLiveFrame();
+  }
+}
+function ledAddFrame(dup) {
+  const base = dup ? ledFrames[ledIdx].leds.slice() : new Array(14).fill(0);
+  ledFrames.splice(ledIdx + 1, 0, { ms: ledFrames[ledIdx].ms || 20, leds: base });
+  ledSelectFrame(ledIdx + 1);
+}
+function ledDeleteFrame() {
+  if (ledFrames.length <= 1) return;
+  ledFrames.splice(ledIdx, 1);
+  ledSelectFrame(Math.min(ledIdx, ledFrames.length - 1));
+}
+function ledInsertTween() {
+  if (ledFrames.length < 2) { alert('Need at least 2 frames to tween.'); return; }
+  const a = ledFrames[ledIdx].leds;
+  const b = ledFrames[(ledIdx + 1) % ledFrames.length].leds;
+  const steps = 10;
+  const inserted = [];
+  for (let s = 1; s <= steps; s++) {
+    const t = s / (steps + 1);
+    const row = new Array(14);
+    for (let i = 0; i < 14; i++) {
+      const va = a[i] >>> 0, vb = b[i] >>> 0;
+      const lerp = (sh) => Math.round(((va >>> sh) & 0xff) * (1 - t) + ((vb >>> sh) & 0xff) * t);
+      row[i] = ((lerp(24) << 24) | (lerp(16) << 16) | (lerp(8) << 8) | lerp(0)) >>> 0;
+    }
+    inserted.push({ ms: 20, leds: row });
+  }
+  ledFrames.splice(ledIdx + 1, 0, ...inserted);
+  updateLedTimelineUI();
+}
+
+function ledRetintAll() {
+  const tr = (ledBrush >>> 24) & 0xff, tg = (ledBrush >>> 16) & 0xff, tb = (ledBrush >>> 8) & 0xff, tw = ledBrush & 0xff;
+  if (tr + tg + tb + tw === 0) { alert('Pick a non-black brush color first.'); return; }
+  for (const fr of ledFrames) {
+    for (let i = 0; i < 14; i++) {
+      const v = fr.leds[i] >>> 0;
+      const r = (v >>> 24) & 0xff, g = (v >>> 16) & 0xff, b = (v >>> 8) & 0xff, w = v & 0xff;
+      const lum = Math.max(r, g, b, w) / 255.0;
+      if (lum <= 0) { fr.leds[i] = 0; continue; }
+      const nr = Math.min(255, Math.round(tr * lum));
+      const ng = Math.min(255, Math.round(tg * lum));
+      const nb = Math.min(255, Math.round(tb * lum));
+      const nw = Math.min(255, Math.round(tw * lum));
+      fr.leds[i] = ((nr << 24) | (ng << 16) | (nb << 8) | nw) >>> 0;
+    }
+  }
+  drawLedFace();
+  maybePushLiveFrame();
+  document.getElementById('led-save-status').textContent = `Re-tinted ${ledFrames.length} frames to #${hex8(ledBrush)} (unsaved).`;
+}
+
+function ledGen(kind) {
+  stopLedPreview();
+  const frames = [];
+  const scaleC = (c, k) => {
+    const sc = (sh) => Math.min(255, Math.round(((c >>> sh) & 0xff) * k));
+    return ((sc(24) << 24) | (sc(16) << 16) | (sc(8) << 8) | sc(0)) >>> 0;
+  };
+  const hsvToRgbw = (h) => {
+    const i = Math.floor(h * 6), f = h * 6 - i, q = 1 - f, t = f;
+    let r=0,g=0,b=0;
+    switch (i % 6) { case 0: r=1;g=t; break; case 1: r=q;g=1; break; case 2: g=1;b=t; break; case 3: g=q;b=1; break; case 4: r=t;b=1; break; case 5: r=1;b=q; break; }
+    return (((Math.round(r*220)<<24)|(Math.round(g*220)<<16)|(Math.round(b*220)<<8)) >>> 0);
+  };
+
+  if (kind === 'breathe') {
+    for (let t = 0; t < 100; t++) {
+      const k = 0.06 + 0.94 * (0.5 - 0.5 * Math.cos(t * Math.PI * 2 / 100));
+      const arr = new Array(14).fill(0);
+      for (let e = 0; e < 2; e++) {
+        for (let i = 0; i < 7; i++) {
+          const dist = Math.abs(i - 3) / 3;
+          arr[e * 7 + i] = scaleC(ledBrush, k * Math.max(0.08, 1 - dist * 0.75));
+        }
+      }
+      frames.push({ ms: 20, leds: arr });
+    }
+  } else if (kind === 'scanner') {
+    for (let t = 0; t < 60; t++) {
+      const pos = 3 + 3 * Math.sin(t * Math.PI * 2 / 60);
+      const arr = new Array(14).fill(0);
+      for (let e = 0; e < 2; e++) {
+        for (let i = 0; i < 7; i++) {
+          const d = Math.abs(i - pos);
+          const k = Math.max(0, 1 - d * 0.65);
+          arr[e * 7 + i] = scaleC(ledBrush || 0xFF100000, k * k);
+        }
+      }
+      frames.push({ ms: 20, leds: arr });
+    }
+  } else if (kind === 'rainbow') {
+    for (let t = 0; t < 90; t++) {
+      const arr = new Array(14);
+      for (let e = 0; e < 2; e++) for (let i = 0; i < 7; i++) arr[e*7+i] = hsvToRgbw(((t/90) + i/7) % 1);
+      frames.push({ ms: 20, leds: arr });
+    }
+  } else if (kind === 'blink') {
+    for (let t = 0; t < 80; t++) {
+      let open = 1;
+      if ((t >= 10 && t < 16) || (t >= 22 && t < 28)) open = 0.04;
+      const arr = new Array(14).fill(0);
+      for (let e = 0; e < 2; e++) { arr[e*7+2] = scaleC(ledBrush, open*0.35); arr[e*7+3] = scaleC(ledBrush, open); arr[e*7+4] = scaleC(ledBrush, open*0.35); }
+      frames.push({ ms: 20, leds: arr });
+    }
+  } else if (kind === 'heartbeat') {
+    for (let t = 0; t < 60; t++) {
+      const beat = Math.exp(-Math.pow((t-10)/3.5, 2)) + 0.75 * Math.exp(-Math.pow((t-20)/4.0, 2));
+      const c = ledBrush || 0xFF082000;
+      const arr = new Array(14).fill(scaleC(c, Math.min(1, 0.06 + beat * 0.94)));
+      frames.push({ ms: 20, leds: arr });
+    }
+  } else if (kind === 'sparkle') {
+    for (let t = 0; t < 80; t++) {
+      const arr = new Array(14).fill(scaleC(ledBrush, 0.08));
+      for (let s = 0; s < 3; s++) arr[Math.floor(Math.random() * 14)] = ledBrush;
+      frames.push({ ms: 40, leds: arr });
+    }
+  } else if (kind === 'candle') {
+    for (let t = 0; t < 80; t++) {
+      const base = 0xFF4A00B0;
+      const arr = new Array(14);
+      for (let i = 0; i < 14; i++) {
+        const flick = 0.45 + 0.55 * Math.random() * (1 - Math.abs((i%7)-3)*0.15);
+        arr[i] = scaleC(base, flick);
+      }
+      frames.push({ ms: 40, leds: arr });
+    }
+  } else if (kind === 'police') {
+    for (let t = 0; t < 40; t++) {
+      const leftOn = (t < 10 && t % 4 < 2) || (t >= 10 && t < 20 && false);
+      const rightOn = (t >= 20 && t < 30 && t % 4 < 2);
+      const arr = new Array(14).fill(0);
+      for (let i = 0; i < 7; i++) { arr[i] = leftOn ? 0xFF000000 : 0x00001800; arr[7+i] = rightOn ? 0x0020FF00 : 0x18000000; }
+      frames.push({ ms: 40, leds: arr });
+    }
+  }
+  ledFrames = frames;
+  ledIdx = 0;
+  ledCurrentFile = `led_${kind}.csv`;
+  ledHasBackup = false;
+  document.getElementById('led-save-name').value = ledCurrentFile;
+  document.getElementById('led-cur-title').textContent = `Preset: ${kind} (${frames.length} frames)`;
+  document.getElementById('led-restore-btn').style.display = 'none';
+  updateLedTimelineUI();
+}
+
+function stopLedPreview() {
+  if (ledPrevTimer) { clearTimeout(ledPrevTimer); ledPrevTimer = null; }
+  const b = document.getElementById('led-prev-play');
+  if (b) b.textContent = 'Preview Play';
+}
+function toggleLedPreview() {
+  if (ledPrevTimer) { stopLedPreview(); return; }
+  document.getElementById('led-prev-play').textContent = 'Pause';
+  const step = () => {
+    ledIdx = (ledIdx + 1) % ledFrames.length;
+    updateLedTimelineUI();
+    ledPrevTimer = setTimeout(step, Math.max(20, ledFrames[ledIdx].ms || 20));
+  };
+  ledPrevTimer = setTimeout(step, 20);
+}
+
+function toggleLedLiveSync() {
+  ledLiveSync = !ledLiveSync;
+  const b = document.getElementById('led-live-sync');
+  b.textContent = ledLiveSync ? 'Live Sync to Beni: ON' : 'Live Sync to Beni: OFF';
+  b.className = ledLiveSync ? 'btn good' : 'btn';
+  if (ledLiveSync) {
+    maybePushLiveFrame(true);
+  } else {
+    ledStopBeni();
+  }
+}
+
+async function maybePushLiveFrame(force) {
+  if (!ledLiveSync) return;
+  const now = performance.now();
+  if (!force && now - ledLastPush < 45) return;
+  ledLastPush = now;
+  const b = +document.getElementById('led-bright').value;
+  try {
+    await fetch('/api/leds/live', {
+      method: 'POST', headers: {'Content-Type':'application/json'},
+      body: JSON.stringify({ leds: ledFrames[ledIdx].leds, brightness: b })
+    });
+    document.getElementById('led-hw-badge').textContent = 'HW: LIVE HOLD';
+    document.getElementById('led-hw-badge').className = 'badge live';
+  } catch (e) {}
+}
+
+async function ledPlayOnBeni(loop) {
+  const b = +document.getElementById('led-bright').value;
+  const r = await fetch('/api/leds/play', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({ name: ledCurrentFile || 'editor', frames: ledFrames, loop, brightness: b })
+  });
+  if (r.ok) {
+    document.getElementById('led-hw-badge').textContent = loop ? 'HW: PLAYING (LOOP)' : 'HW: PLAYING';
+    document.getElementById('led-hw-badge').className = 'badge live';
+  } else {
+    alert('Live play failed: ' + await r.text());
+  }
+}
+
+async function ledStopBeni() {
+  ledLiveSync = false;
+  const b = document.getElementById('led-live-sync');
+  if (b) { b.textContent = 'Live Sync to Beni: OFF'; b.className = 'btn'; }
+  await fetch('/api/leds/stop', { method: 'POST' });
+  document.getElementById('led-hw-badge').textContent = 'HW: IDLE';
+  document.getElementById('led-hw-badge').className = 'badge';
+}
+
+async function loadLedFiles() {
+  const r = await fetch('/api/leds/files');
+  if (!r.ok) return;
+  const d = await r.json();
+  const list = document.getElementById('led-file-list');
+  list.innerHTML = '';
+  for (const f of d.files || []) {
+    const div = document.createElement('div');
+    div.className = 'sortie-item' + (ledCurrentFile === f.name ? ' selected' : '');
+    const durS = (f.total_ms / 1000).toFixed(1);
+    const badge = f.is_stock_backup
+      ? '<span class="badge">STOCK BACKUP</span>'
+      : f.has_stock_backup
+        ? '<span class="badge warn">MODIFIED</span>'
+        : '<span class="badge live">CSV</span>';
+    div.innerHTML = `
+      <div class="sortie-top"><b>${f.name}</b>${badge}</div>
+      <div class="sortie-sub">${f.frame_count} frames · ${durS}s · ${fmtBytes(f.size_bytes)}</div>
+      <div class="rc-row" style="margin-top:3px">
+        <button class="btn good" onclick="event.stopPropagation();loadLedFile('${f.name}')">Load</button>
+        <button class="btn" onclick="event.stopPropagation();playSavedLed('${f.name}')">Play on Beni</button>
+        ${f.has_stock_backup ? `<button class="btn warn" onclick="event.stopPropagation();ledRestoreStock('${f.name}')">Restore</button>` : ''}
+      </div>`;
+    div.onclick = () => loadLedFile(f.name);
+    list.appendChild(div);
+  }
+  document.getElementById('led-save-status').textContent = d.writable
+    ? '/md/etc writable · stock backups (*_stock.csv) protected.'
+    : '/md/etc is READ-ONLY (enable writable overlay to save).';
+}
+
+async function loadLedFile(name) {
+  stopLedPreview();
+  const r = await fetch(`/api/leds/file/${encodeURIComponent(name)}`);
+  if (!r.ok) { alert(await r.text()); return; }
+  const d = await r.json();
+  ledFrames = d.frames && d.frames.length ? d.frames : [{ ms: 20, leds: new Array(14).fill(0) }];
+  ledIdx = 0;
+  ledCurrentFile = d.name;
+  ledHasBackup = !!d.has_stock_backup;
+  document.getElementById('led-cur-title').textContent = `${d.name} (${ledFrames.length} frames, ${(d.total_ms/1000).toFixed(1)}s)`;
+  document.getElementById('led-save-name').value = d.is_stock_backup ? d.name.replace(/_stock\.csv$/i, '.csv') : d.name;
+  document.getElementById('led-restore-btn').style.display = ledHasBackup ? 'inline-flex' : 'none';
+  updateLedTimelineUI();
+  loadLedFiles();
+}
+
+async function playSavedLed(name) {
+  const b = +document.getElementById('led-bright').value;
+  const r = await fetch('/api/leds/play', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({ name, loop: true, brightness: b })
+  });
+  if (r.ok) {
+    document.getElementById('led-hw-badge').textContent = `HW: ${name}`;
+    document.getElementById('led-hw-badge').className = 'badge live';
+  }
+}
+
+async function ledSaveCSV() {
+  const name = document.getElementById('led-save-name').value.trim();
+  if (!/^led_[a-zA-Z0-9][a-zA-Z0-9_-]*\.csv$/.test(name)) {
+    alert('Filename must match led_<name>.csv'); return;
+  }
+  if (/_stock\.csv$/i.test(name)) {
+    alert('Cannot overwrite protected *_stock.csv backups!'); return;
+  }
+  if (!confirm(`Save ${ledFrames.length} frames to /md/etc/${name}?\n(Existing stock files are automatically backed up to *_stock.csv first.)`)) return;
+  const r = await fetch(`/api/leds/file/${encodeURIComponent(name)}`, {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({ frames: ledFrames })
+  });
+  if (!r.ok) { alert('Save failed: ' + await r.text()); return; }
+  const d = await r.json();
+  ledCurrentFile = name;
+  const msg = d.backed_up ? `Saved ${name} (backed up original to ${d.backed_up})` : `Saved ${name} (${d.frame_count} frames)`;
+  document.getElementById('led-save-status').textContent = msg;
+  loadLedFiles();
+}
+
+async function ledRestoreStock(target) {
+  const name = target || document.getElementById('led-save-name').value.trim();
+  if (!confirm(`Restore /md/etc/${name} from its *_stock.csv backup?`)) return;
+  const r = await fetch(`/api/leds/restore/${encodeURIComponent(name)}`, { method: 'POST' });
+  if (!r.ok) { alert('Restore failed: ' + await r.text()); return; }
+  document.getElementById('led-save-status').textContent = `Restored ${name} from stock backup!`;
+  await loadLedFile(name);
+}
+
+function ledDownloadCSV() {
+  const lines = ledFrames.map(f => `${f.ms},` + f.leds.map(v => hex8(v)).join(',')).join('\n') + '\n';
+  const blob = new Blob([lines], { type: 'text/csv' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = document.getElementById('led-save-name').value.trim() || 'led_custom.csv';
+  a.click();
 }
 
 // Init
