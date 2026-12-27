@@ -15,12 +15,14 @@ Logs to stdout/stderr (redirect to /tmp/beni_btn_daemon.log when run from init.d
 
 from __future__ import annotations
 
+import math
 import os
 import signal
 import struct
 import subprocess
 import sys
 import time
+import wave
 from pathlib import Path
 
 SHM_KEY_EVENT = Path("/dev/shm/md_bus_v2__data_key_event")
@@ -28,9 +30,13 @@ STUDIO_BIN = Path("/blackbox/opt/bin/beni-studio")
 DESK_BIN = Path("/blackbox/opt/bin/desk-mode")
 VOICE_BIN = Path("/blackbox/opt/bin/beni-droid-voice")
 LED_BIN = Path("/blackbox/opt/bin/beni-led")
+AUDIO_PLAYER = Path("/md/bin/test_audio_file_player")
 
 TAP_WINDOW_S = 1.45  # PMU emits short clicks at ~0.85-1.15s min cadence
 POLL_S = 0.04
+# Warm C-major ascending pips: C5 -> E5 -> G5 -> C6
+TAP_FREQS_HZ = (523.25, 659.25, 783.99, 1046.50)
+TAP_WAV_DIR = Path("/tmp")
 
 
 def log(msg: str) -> None:
@@ -72,6 +78,73 @@ def is_pmu_power_click(slot: bytes) -> tuple[bool, int]:
     pmu_ts_ms = struct.unpack_from("<I", slot, 52)[0]
     rc_index = slot[58]
     return (key_id == 1 and rc_index == 0xFF), pmu_ts_ms
+
+
+def build_md_env() -> dict[str, str]:
+    env = dict(os.environ)
+    libs = ["/md/lib", "/usr/hobot/lib"]
+    deps = Path("/md/deps")
+    if deps.is_dir():
+        libs.extend(str(p) for p in sorted(deps.glob("*/lib")) if p.is_dir())
+    if env.get("LD_LIBRARY_PATH"):
+        libs.append(env["LD_LIBRARY_PATH"])
+    env["LD_LIBRARY_PATH"] = ":".join(libs)
+    return env
+
+
+def ensure_tap_wavs() -> list[Path]:
+    """Pre-generate 4 short ascending musical pips (C5, E5, G5, C6) for zero-latency tap feedback."""
+    sr = 24000
+    dur_s = 0.095
+    n_samples = int(sr * dur_s)
+    attack = int(sr * 0.008)
+    paths: list[Path] = []
+    for idx, freq in enumerate(TAP_FREQS_HZ, start=1):
+        out = TAP_WAV_DIR / f"beni_tap_{idx}.wav"
+        paths.append(out)
+        if out.exists() and out.stat().st_size > 100:
+            continue
+        pcm = bytearray(n_samples * 2)
+        for i in range(n_samples):
+            t = i / float(sr)
+            env = (i / float(attack)) if i < attack else math.exp(-5.0 * (i - attack) / float(max(1, n_samples - attack)))
+            # Warm fundamental + gentle 2nd harmonic (no harsh square click)
+            sig = 0.80 * math.sin(2.0 * math.pi * freq * t) + 0.20 * math.sin(2.0 * math.pi * (2.0 * freq) * t)
+            val = max(-32767, min(32767, int(sig * env * 0.48 * 32767.0)))
+            struct.pack_into("<h", pcm, i * 2, val)
+        tmp = out.with_suffix(".wav.tmp")
+        with wave.open(str(tmp), "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(sr)
+            wf.writeframes(bytes(pcm))
+        tmp.replace(out)
+    return paths
+
+
+def play_tap_beep(tap_num: int, wavs: list[Path]) -> None:
+    """Play an immediate ascending beep on each registered button tap (works in Full & Desk Mode)."""
+    if not wavs:
+        return
+    wav = wavs[min(max(tap_num, 1), len(wavs)) - 1]
+    if not wav.exists():
+        return
+    try:
+        if is_proc_running("md_audio") and AUDIO_PLAYER.exists():
+            subprocess.Popen(
+                [str(AUDIO_PLAYER), "play", "-p", str(wav)],
+                env=build_md_env(),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        else:
+            subprocess.Popen(
+                ["aplay", "-q", "-D", "plughw:0,0", str(wav)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+    except Exception:
+        pass
 
 
 def play_sfx(style: str, volume: float = 0.65, wait: bool = False) -> None:
@@ -171,6 +244,8 @@ def main() -> int:
     signal.signal(signal.SIGTERM, _stop)
     signal.signal(signal.SIGINT, _stop)
 
+    tap_wavs = ensure_tap_wavs()
+
     # Wait for md_sys to create the key_event SHM ring
     log("Waiting for /dev/shm/md_bus_v2__data_key_event ...")
     ring = None
@@ -207,6 +282,7 @@ def main() -> int:
                         last_pmu_ts = pmu_ts
                         tap_count += 1
                         last_tap_mono = now
+                        play_tap_beep(tap_count, tap_wavs)
                         log(f"Power button tap #{tap_count} (seq={s}, pmu_ts={pmu_ts})")
                 last_seq = seq
 
