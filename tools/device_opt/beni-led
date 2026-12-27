@@ -242,6 +242,99 @@ def cmd_write_dizzy_csv(
     print(f"Wrote {len(lines)} frames ({len(lines) * frame_ms / 1000.0:.2f}s loop, {revs:.1f} revs) -> {dst}")
 
 
+def generate_eyelids_frames(
+    num_frames: int = 300,
+    frame_ms: int = 20,
+    color: int = 0x180600D0,
+    brightness: float = 1.0,
+) -> list[list[int]]:
+    """Generate a warm, organic 'sleepy eyelids opening from a dim pupil' boot animation.
+
+    Physical 2-3-2 hex eye rows (looking at Beni from the front):
+      Top lid:    [6, 5]     and [13, 12]
+      Mid / Slit: [2, 3, 4]  and [9, 10, 11]  (3 & 10 = center pupils)
+      Bottom lid: [1, 0]     and [8, 7]
+    """
+    base = scale_color(color, brightness)
+
+    def ss(t: float) -> float:
+        x = max(0.0, min(1.0, t))
+        return 0.5 - 0.5 * math.cos(math.pi * x)
+
+    frames: list[list[int]] = []
+    total_s = num_frames * frame_ms / 1000.0
+    for k in range(num_frames):
+        t = k * frame_ms / 1000.0
+
+        # 1. Dim pupil fade-in (0.0 -> 1.1s), then full wake-up brightness (2.5 -> 4.2s)
+        if t < 1.1:
+            pupil = 0.28 * ss(t / 1.1)
+        elif t < 2.4:
+            pupil = 0.28 + 0.32 * ss((t - 1.1) / 1.3)
+        elif t < 4.2:
+            pupil = 0.60 + 0.38 * ss((t - 2.4) / 1.8)
+        else:
+            pupil = 0.98
+
+        # 2. Horizontal slit [2, 4] opens softly after pupil appears (1.0 -> 2.3s)
+        if t < 1.0:
+            side = 0.0
+        elif t < 2.3:
+            side = 0.26 * ss((t - 1.0) / 1.3)
+        elif t < 4.2:
+            side = 0.26 + 0.14 * ss((t - 2.3) / 1.9)
+        else:
+            side = 0.40
+
+        # 3. Bottom lid [1, 0] opens (2.7 -> 4.0s), top lid [6, 5] lifts slightly after (3.0 -> 4.4s)
+        bot = 0.24 * ss((t - 2.7) / 1.3) if t >= 2.7 else 0.0
+        top = 0.24 * ss((t - 3.0) / 1.4) if t >= 3.0 else 0.0
+
+        # 4. Two natural blinks: sleepy squint-blink @ 2.35s, crisp awake blink @ 5.25s
+        blink = 1.0
+        for b_center, b_half in ((2.35, 0.22), (min(5.25, total_s - 0.55), 0.14)):
+            d = abs(t - b_center)
+            if d < b_half:
+                # Dip smoothly down to a tiny warm slit (0.08) then reopen
+                blink = min(blink, 0.08 + 0.92 * ss(d / b_half))
+
+        # Subtle alive breathing on the wide-open phase
+        if t >= 4.2:
+            breath = 0.94 + 0.06 * math.sin(2.0 * math.pi * (t - 4.2) / 1.8)
+        else:
+            breath = 1.0
+
+        p_lvl = pupil * blink * breath
+        s_lvl = side * blink * breath
+        t_lvl = top * (blink ** 1.4) * breath
+        b_lvl = bot * (blink ** 1.4) * breath
+
+        eye = [
+            scale_color(base, b_lvl),  # 0 bottom-right
+            scale_color(base, b_lvl),  # 1 bottom-left
+            scale_color(base, s_lvl),  # 2 mid-left
+            scale_color(base, p_lvl),  # 3 center pupil
+            scale_color(base, s_lvl),  # 4 mid-right
+            scale_color(base, t_lvl),  # 5 top-right
+            scale_color(base, t_lvl),  # 6 top-left
+        ]
+        frames.append(eye + eye)
+    return frames
+
+
+def cmd_write_eyelids_csv(
+    dst: Path,
+    num_frames: int = 300,
+    frame_ms: int = 20,
+    color: int = 0x180600D0,
+    brightness: float = 1.0,
+) -> None:
+    frames = generate_eyelids_frames(num_frames=num_frames, frame_ms=frame_ms, color=color, brightness=brightness)
+    lines = [f"{frame_ms}," + ",".join(f"{px:08X}" for px in fr) for fr in frames]
+    dst.write_text("\n".join(lines) + "\n")
+    print(f"Wrote {len(lines)} frames ({len(lines) * frame_ms / 1000.0:.2f}s eyelids-opening) -> {dst}")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Control Beni's 14 SK6812 RGBW eye LEDs.")
     ap.add_argument(
@@ -296,6 +389,11 @@ def main() -> int:
     p_dz.add_argument("--frames", type=int, default=270, help="Frame count at 20ms/frame (default 270 = 5.4s loop)")
     p_dz.add_argument("--revs", type=float, default=3.0, help="Full revolutions per loop (default 3.0)")
 
+    p_ey = sub.add_parser("eyelids-csv", help="Generate warm 'eyelids opening from dim pupil' boot animation CSV")
+    p_ey.add_argument("dst", type=Path)
+    p_ey.add_argument("--frames", type=int, default=300, help="Frame count at 20ms/frame (default 300 = 6.0s)")
+    p_ey.add_argument("--color", default="warm", help="Target eye color preset or RRGGBB[WW] hex (default warm)")
+
     p_eff = sub.add_parser("effect", help="Control md_sys native CSV effect engine (/cmd/led/effect_ctrl)")
     p_eff.add_argument("action", choices=("play", "stop", "pause", "resume"))
     p_eff.add_argument("path", nargs="?", default="/md/etc/led_daily.csv")
@@ -311,6 +409,9 @@ def main() -> int:
         return 0
     if args.cmd == "dizzy-csv":
         cmd_write_dizzy_csv(args.dst, num_frames=args.frames, frame_ms=20, brightness=br, revs=args.revs)
+        return 0
+    if args.cmd == "eyelids-csv":
+        cmd_write_eyelids_csv(args.dst, num_frames=args.frames, frame_ms=20, color=parse_color(args.color), brightness=br)
         return 0
 
     if args.cmd == "effect":
