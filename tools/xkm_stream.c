@@ -89,6 +89,10 @@ int main(int argc, char **argv) {
             fprintf(stderr, "xkm_identity_get_cert_der rc=%d\n", rc);
             return 1;
         }
+        if (der_len > sizeof(der)) {
+            fprintf(stderr, "invalid der_len=%zu\n", der_len);
+            return 1;
+        }
         for (size_t i = 0; i < der_len; i++) printf("%02x", der[i]);
         printf("\n");
         return 0;
@@ -109,6 +113,10 @@ int main(int argc, char **argv) {
         int rc = f_attest(ch, out);
         if (rc != 0) { fprintf(stderr, "xkm_security_device_attest rc=%d\n", rc); return 1; }
         uint16_t cert_len = (uint16_t)(out[0] | ((uint16_t)out[1] << 8));
+        if (cert_len > 0x384) {
+            fprintf(stderr, "invalid cert_len=%u (max %u)\n", cert_len, 0x384u);
+            return 1;
+        }
         for (uint16_t i = 0; i < cert_len; i++) printf("%02x", out[2 + i]);
         printf("\n");
         for (int i = 0; i < 64; i++) printf("%02x", out[0x386 + i]);
@@ -125,6 +133,10 @@ int main(int argc, char **argv) {
         size_t msg_len = 0;
         if (strcmp(argv[3], "hex") == 0) {
             size_t sl = strlen(argv[4]);
+            if (sl % 2 != 0 || sl / 2 > sizeof(msg)) {
+                fprintf(stderr, "invalid hex message length: %zu\n", sl);
+                return 2;
+            }
             for (size_t i = 0; i < sl / 2; i++) {
                 unsigned int b = 0;
                 sscanf(argv[4] + 2 * i, "%02x", &b);
@@ -133,6 +145,10 @@ int main(int argc, char **argv) {
             msg_len = sl / 2;
         } else {
             msg_len = strlen(argv[4]);
+            if (msg_len > sizeof(msg)) {
+                fprintf(stderr, "message too long: %zu > %zu\n", msg_len, sizeof(msg));
+                return 2;
+            }
             memcpy(msg, argv[4], msg_len);
         }
         void *ctx = NULL;
@@ -143,6 +159,7 @@ int main(int argc, char **argv) {
         rc = f_sign(ctx, msg, msg_len, rs, &rs_len);
         f_close(ctx);
         if (rc != 0) { fprintf(stderr, "xkm_identity_sign_challenge rc=%d\n", rc); return 1; }
+        if (rs_len > sizeof(rs)) { fprintf(stderr, "invalid rs_len=%zu\n", rs_len); return 1; }
         for (size_t i = 0; i < rs_len; i++) printf("%02x", rs[i]);
         printf("\n");
         return 0;
@@ -197,6 +214,10 @@ int main(int argc, char **argv) {
         fn_open f_open = (fn_open)dlsym(lib, "xkm_open");
         fn_probe f_probe = (fn_probe)dlsym(lib, "xkm_probe_ota_key_status");
         fn_close f_close = (fn_close)dlsym(lib, "xkm_close");
+        if (!f_open || !f_probe || !f_close) {
+            fprintf(stderr, "missing probe_ota symbols\n");
+            return 1;
+        }
         void *c1 = NULL;
         int ro = f_open(&c1, 1);
         fprintf(stderr, "xkm_open(1)=%d\n", ro);
@@ -218,6 +239,10 @@ int main(int argc, char **argv) {
         fn_close f_close = (fn_close)dlsym(lib, "xkm_close");
         fn_load_blob f_load = (fn_load_blob)dlsym(lib, "xkm_load_blob");
         fn_ecdh f_ecdh = (fn_ecdh)dlsym(lib, "xkm_ecdh_ble");
+        if (!f_open || !f_close || !f_load || !f_ecdh) {
+            fprintf(stderr, "missing probe symbols\n");
+            return 1;
+        }
         size_t env_len = 0;
         uint8_t *env = read_all(argv[3], &env_len);
         void *c2 = NULL, *c6 = NULL;
@@ -239,8 +264,10 @@ int main(int argc, char **argv) {
                 f_close(c6);
             } else {
                 fprintf(stderr, "cid=%d open=%d\n", cid, r6);
+                if (r6 == 0 && c6) f_close(c6);
             }
         }
+        free(env);
         return 0;
     }
 
