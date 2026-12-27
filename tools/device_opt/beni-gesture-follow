@@ -511,6 +511,11 @@ def apply_indoor_follow_params(
         return False
 
     try:
+        # Preload libmuml.so with RTLD_GLOBAL so libmd_param_center.so resolves symbols
+        # even when beni-gesture-follow is invoked without LD_LIBRARY_PATH=/md/lib.
+        for dep in ("/md/lib/libmuml.so",):
+            if Path(dep).exists():
+                ctypes.CDLL(dep, mode=ctypes.RTLD_GLOBAL)
         lib = ctypes.CDLL(str(lib_path))
         lib.md_param_center_init_client.argtypes = [ctypes.c_char_p]
         lib.md_param_center_init_client.restype = ctypes.c_int

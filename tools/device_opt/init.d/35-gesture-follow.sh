@@ -29,6 +29,7 @@ if [ -f "$PIDFILE" ]; then
     fi
 fi
 
+export LD_LIBRARY_PATH="/md/lib:/usr/hobot/lib:${LD_LIBRARY_PATH:-}"
 "$BIN" --mode tail --nav-level 2 --max-speed 1.2 >> "$LOG" 2>&1 &
 NEW_PID="$!"
 echo "$NEW_PID" > "$PIDFILE"
