@@ -97,6 +97,14 @@ func TestBuildCtrlCmdPacket(t *testing.T) {
 	}
 }
 
+func TestRemoteControllerDefaultsActiveStandState(t *testing.T) {
+	rc := NewRemoteController()
+	defer rc.Stop()
+	if rc.curCmd.TargetState != 3 {
+		t.Fatalf("expected default TargetState=3 (Active/Stand), got %d", rc.curCmd.TargetState)
+	}
+}
+
 func TestDecodeTopicEnvelopeAndJPEG(t *testing.T) {
 	topic := "/data/pnl/debug_rect_small_l"
 	payload := append([]byte{0x01, 0x02, 0x03}, []byte{0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10}...)

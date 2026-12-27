@@ -27,7 +27,9 @@ type RemoteController struct {
 
 func NewRemoteController() *RemoteController {
 	rc := &RemoteController{
-		curCmd: CtrlCmdInput{Height: 0.11, LocoProfile: 1},
+		// Default TargetState=3 (Active/Stand): sending TargetState=0 causes md_control
+		// to immediately transition Beni to Released (sit/lie down).
+		curCmd: CtrlCmdInput{Height: 0.28, LocoProfile: 1, TargetState: 3},
 		stopCh: make(chan struct{}),
 	}
 	go rc.loop()
@@ -136,14 +138,23 @@ func (rc *RemoteController) HandleEngage(w http.ResponseWriter, r *http.Request)
 	rc.mu.Lock()
 	rc.engaged = body.Engaged
 	rc.lastBeat = time.Now()
-	if !body.Engaged {
+	if body.Engaged {
+		// Never engage with TargetState=0 (which makes md_control drop Beni to Released/Sit)
+		if rc.curCmd.TargetState == 0 {
+			rc.curCmd.TargetState = 3
+		}
+		if rc.curCmd.Height < 0.15 {
+			rc.curCmd.Height = 0.28
+		}
+	} else {
 		rc.curCmd.VelX = 0
 		rc.curCmd.VelY = 0
 		rc.curCmd.YawRate = 0
 		rc.stopProcLocked()
 	}
+	ts := rc.curCmd.TargetState
 	rc.mu.Unlock()
-	writeJSON(w, map[string]any{"engaged": body.Engaged})
+	writeJSON(w, map[string]any{"engaged": body.Engaged, "target_state": ts})
 }
 
 func (rc *RemoteController) HandleCmd(w http.ResponseWriter, r *http.Request) {

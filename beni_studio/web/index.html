@@ -339,9 +339,9 @@
       <div class="rc-controls">
         <div class="rc-row">
           <span style="font-size:12px;color:var(--muted)">Posture:</span>
-          <button class="btn" onclick="setTargetState(0)">Release</button>
-          <button class="btn good" onclick="setTargetState(1)">Stand</button>
-          <button class="btn" onclick="setTargetState(4)">Crouch</button>
+          <button id="btn-st-3" class="btn good" onclick="setTargetState(3)">Stand (Active)</button>
+          <button id="btn-st-0" class="btn" onclick="setTargetState(0)">Sit / Release</button>
+          <button id="btn-st-4" class="btn" onclick="setTargetState(4)">Crouch</button>
           <button class="btn warn" onclick="triggerJump()">Jump</button>
         </div>
         <div class="rc-row">
@@ -1141,12 +1141,23 @@ let rcArmed = false;
 const rcState = {
   vel_x: 0, vel_y: 0, yaw_rate: 0, gimbal_yaw: 0, gimbal_pitch: 0,
   height: 0.28, pitch_angle: 0, roll_angle: 0, loco_profile: 1,
-  action_trigger: 0, target_state: 0, jump_height: 0.18, jump_distance: 0.0
+  action_trigger: 0, target_state: 3, jump_height: 0.18, jump_distance: 0.0
 };
 const keysDown = new Set();
 
+function syncPostureButtons() {
+  for (const st of [3, 0, 4]) {
+    const b = document.getElementById('btn-st-' + st);
+    if (b) b.className = rcState.target_state === st ? (st === 0 ? 'btn warn' : 'btn good') : 'btn';
+  }
+}
+
 async function toggleArm() {
   rcArmed = !rcArmed;
+  if (rcArmed && rcState.target_state === 0) {
+    rcState.target_state = 3;
+    syncPostureButtons();
+  }
   const r = await fetch('/api/ctrl/engage', {
     method: 'POST', headers: {'Content-Type':'application/json'},
     body: JSON.stringify({ engaged: rcArmed })
@@ -1160,12 +1171,13 @@ async function triggerEStop() {
   rcArmed = false;
   rcState.vel_x = rcState.vel_y = rcState.yaw_rate = rcState.action_trigger = 0;
   rcState.target_state = 0;
+  syncPostureButtons();
   await fetch('/api/ctrl/estop', { method: 'POST' });
   const btn = document.getElementById('btn-arm');
   btn.textContent = 'ARM RC'; btn.className = 'btn warn';
 }
 
-function setTargetState(st) { rcState.target_state = st; }
+function setTargetState(st) { rcState.target_state = st; syncPostureButtons(); }
 function triggerJump() { rcState.action_trigger = 1; }
 
 function bindStick(padId, knobId, onMove) {
