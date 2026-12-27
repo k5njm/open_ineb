@@ -41,15 +41,28 @@ start_overlay() {
     rm -f /dev/shm/md_bus_* 2>/dev/null || true
 
     while mount | grep -q "^/dev/loop.* on /md "; do
-        umount /md || break
+        if ! umount /md; then
+            echo "[v26-12-overlay] ERROR: failed to unmount existing /md loop mount" >&2
+            exit 1
+        fi
     done
     if mount | grep -q " on /etc/version "; then
-        umount /etc/version || true
+        if ! umount /etc/version; then
+            echo "[v26-12-overlay] ERROR: failed to unmount existing /etc/version mount" >&2
+            exit 1
+        fi
     fi
 
     sysctl -w net.core.wmem_max=1048576 net.core.rmem_max=1048576 >/dev/null 2>&1 || true
-    mount --bind "$VER_FILE" /etc/version
-    mount -t ext4 -o loop,rw,relatime "$IMG" /md
+    if ! mount --bind "$VER_FILE" /etc/version; then
+        echo "[v26-12-overlay] ERROR: failed to bind-mount $VER_FILE on /etc/version" >&2
+        exit 1
+    fi
+    if ! mount -t ext4 -o loop,rw,relatime "$IMG" /md; then
+        echo "[v26-12-overlay] ERROR: failed to mount $IMG on /md; rolling back /etc/version" >&2
+        umount /etc/version 2>/dev/null || true
+        exit 1
+    fi
     # Clear cached boot_id so V26.12 md_upgrade refreshes [X5Core] version cleanly
     rm -f /blackbox/upgrade/.boot_id 2>/dev/null || true
 
@@ -71,17 +84,32 @@ stop_overlay() {
     killall -9 md_usbd 2>/dev/null || true
     sleep 2
     rm -f /dev/shm/md_bus_* 2>/dev/null || true
+    local rc=0
     while mount | grep -q "^/dev/loop.* on /md "; do
-        umount /md || break
+        if ! umount /md; then
+            echo "[v26-12-overlay] ERROR: failed to unmount /md loop mount (busy?)" >&2
+            rc=1
+            break
+        fi
     done
-    if mount | grep -q " on /etc/version "; then
-        umount /etc/version || true
+    if mount | grep -q "^/dev/loop.* on /md "; then
+        echo "[v26-12-overlay] ERROR: /md loop mount still attached; leaving /etc/version mounted to avoid version mismatch" >&2
+        rc=1
+    elif mount | grep -q " on /etc/version "; then
+        if ! umount /etc/version; then
+            echo "[v26-12-overlay] ERROR: failed to unmount /etc/version" >&2
+            rc=1
+        fi
     fi
     rm -f /blackbox/upgrade/.boot_id 2>/dev/null || true
     /etc/init.d/S98usb_host start >/dev/null 2>&1 || true
     /usr/bin/mdctl.sh start --all >/dev/null 2>&1 || true
     sleep 3
     ensure_net
+    if [ "$rc" -ne 0 ]; then
+        echo "[v26-12-overlay] ERROR: revert incomplete (rc=$rc); current version: $(head -n2 /etc/version | tail -n1)" >&2
+        exit "$rc"
+    fi
     echo "[v26-12-overlay] REVERTED to stock V26.11 ($(head -n2 /etc/version | tail -n1))"
 }
 
