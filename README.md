@@ -63,6 +63,7 @@ Start with these three guides under [`docs/`](docs/):
 | Guide | What It Covers |
 |---|---|
 | [Hardware Reference](docs/hardware.md) | SoCs, optics/cameras, MCUs, USB-C PD quirk, RGBW LEDs, AEC audio, and buses |
+| [Behaviors & Interactions](docs/behaviors.md) | Stock Ego Mode, physical detectors, HaGRID BPU gestures, Follow safety (`nav_level`), and custom `open_ineb` behaviors |
 | [X5 Linux OS & Services](docs/x5_os_and_services.md) | On-robot daemons, Iceoryx2/FastDDS topics, AI models, and USB gadget setup |
 | [System & Protocol Architecture](docs/architecture.md) | BLE `ProtocolV0`, local HTTP APIs, UCP + Zenoh transport, and OTA overview |
 | [UCP + Zenoh-over-UCP Protocol](docs/ucp_zenoh_protocol.md) | Byte-level UCP (`:9007`), `mdZenohOverUcp`, Zenoh Protobufs, and TUS upload |

@@ -1,0 +1,149 @@
+"""Unit tests for tools/device_opt/beni-gesture-follow."""
+
+from __future__ import annotations
+
+import importlib.machinery
+import importlib.util
+import struct
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+SCRIPT = ROOT / "tools" / "device_opt" / "beni-gesture-follow"
+
+loader = importlib.machinery.SourceFileLoader("beni_gesture_follow", str(SCRIPT))
+spec = importlib.util.spec_from_loader(loader.name, loader)
+assert spec is not None
+mod = importlib.util.module_from_spec(spec)
+sys_modules_guard = __import__("sys").modules
+sys_modules_guard[loader.name] = mod
+loader.exec_module(mod)
+
+
+def _make_pose(
+    *,
+    ls=(0.60, 0.35, 0.95),
+    rs=(0.40, 0.35, 0.95),
+    le=(0.64, 0.50, 0.90),
+    re=(0.36, 0.50, 0.90),
+    lw=(0.43, 0.42, 0.90),
+    rw=(0.57, 0.42, 0.90),
+    lh=(0.56, 0.65, 0.90),
+    rh=(0.44, 0.65, 0.90),
+    tracking_id=7,
+    target_type=0,
+):
+    kps = [(0.5, 0.2, 0.9)] * 17
+    kps[mod.KP_L_SHOULDER] = ls
+    kps[mod.KP_R_SHOULDER] = rs
+    kps[mod.KP_L_ELBOW] = le
+    kps[mod.KP_R_ELBOW] = re
+    kps[mod.KP_L_WRIST] = lw
+    kps[mod.KP_R_WRIST] = rw
+    kps[mod.KP_L_HIP] = lh
+    kps[mod.KP_R_HIP] = rh
+    return mod.PersonPose(
+        seq=1,
+        timestamp_ns=123456,
+        state=1,
+        tracking_id=tracking_id,
+        target_type=target_type,
+        bbox_xywh=(0.3, 0.1, 0.4, 0.8),
+        keypoints=kps,
+    )
+
+
+def test_x_arms_clear_chest_cross():
+    pose = _make_pose()
+    res = mod.detect_x_arms(pose)
+    assert res.matched, res
+    assert res.reason == "x_arms"
+    assert res.wrist_cross_ratio > 0.5
+    assert 0.45 < res.cross_x < 0.55
+    assert 0.38 < res.cross_y < 0.52
+
+
+def test_x_arms_far_distance_scale_invariance():
+    # Person ~4.5m away: shoulder span only ~0.06 of frame width
+    pose = _make_pose(
+        ls=(0.53, 0.42, 0.80),
+        rs=(0.47, 0.42, 0.80),
+        le=(0.54, 0.47, 0.75),
+        re=(0.46, 0.47, 0.75),
+        lw=(0.48, 0.44, 0.75),
+        rw=(0.52, 0.44, 0.75),
+        lh=(0.52, 0.53, 0.75),
+        rh=(0.48, 0.53, 0.75),
+    )
+    res = mod.detect_x_arms(pose)
+    assert res.matched, res
+
+
+def test_x_arms_rejects_normal_resting_arms():
+    pose = _make_pose(
+        le=(0.64, 0.50, 0.90),
+        re=(0.36, 0.50, 0.90),
+        lw=(0.63, 0.64, 0.90),
+        rw=(0.37, 0.64, 0.90),
+    )
+    res = mod.detect_x_arms(pose)
+    assert not res.matched
+    assert res.reason == "wrists_not_crossed"
+
+
+def test_x_arms_rejects_crossed_above_head():
+    pose = _make_pose(
+        le=(0.62, 0.22, 0.90),
+        re=(0.38, 0.22, 0.90),
+        lw=(0.44, 0.10, 0.90),
+        rw=(0.56, 0.10, 0.90),
+    )
+    res = mod.detect_x_arms(pose)
+    assert not res.matched
+    assert res.reason in ("cross_outside_chest", "wrists_outside_chest")
+
+
+def test_x_arms_rejects_low_confidence():
+    pose = _make_pose(lw=(0.43, 0.42, 0.12))
+    res = mod.detect_x_arms(pose)
+    assert not res.matched
+    assert res.reason == "low_conf"
+
+
+def test_scheduler_status_ego_gate():
+    buf = bytearray(96)
+    buf[0x2C] = 1  # Camera
+    buf[0x2D] = 0  # Manual/Ego idle
+    buf[0x2F] = 0  # unlocked
+    buf[0x30] = 0  # not paused
+    buf[0x4E] = 1  # ego_active=1
+    st = mod.parse_scheduler_status(10, bytes(buf))
+    assert st is not None and st.is_ego_idle_ready
+
+    # Actively following outdoors -> ego_active=0 (and/or sub_mode != 0) MUST block!
+    buf[0x4E] = 0
+    st2 = mod.parse_scheduler_status(11, bytes(buf))
+    assert st2 is not None and not st2.is_ego_idle_ready
+
+    # Stowed/locked -> MUST block!
+    buf[0x4E] = 1
+    buf[0x2F] = 1
+    st3 = mod.parse_scheduler_status(12, bytes(buf))
+    assert st3 is not None and not st3.is_ego_idle_ready
+
+
+def test_motion_play_cmd_packet_layout():
+    pkt = mod.build_motion_play_cmd_packet(
+        seq=42,
+        motion_id=132,
+        target_id=7,
+        mono_ns=1111,
+        real_ns=2222,
+    )
+    assert len(pkt) == 64
+    assert pkt[0:4] == b"\x01\x02\x01\x00"
+    assert struct.unpack_from("<III", pkt, 4) == (0x0A, 42, 24)
+    assert struct.unpack_from("<QQQ", pkt, 16) == (1111, 2222, 2222)
+    assert pkt[40] == 1
+    assert struct.unpack_from("<I", pkt, 44)[0] == 132
+    assert pkt[48] == 1
+    assert struct.unpack_from("<I", pkt, 52)[0] == 7

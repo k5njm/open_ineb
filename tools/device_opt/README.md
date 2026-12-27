@@ -11,6 +11,7 @@ Hardware-verified, reversible utilities for a [Latchkey](https://github.com/a-bi
 | [`beni-droid-voice`](beni-droid-voice) | `/blackbox/opt/bin/beni-droid-voice` | Zero-dep pure-Python Star Wars astromech voice synthesizer (24 styles incl. `wakeup`/`stretch`/`settle` × 3 personas; adapted from [saphid/beni-lab](https://github.com/saphid/beni-lab), MIT `Copyright (c) 2026 saphid and beni-lab contributors`). Plays directly through live `md_audio` via `test_audio_file_player` or exports WAV (`--out`). |
 | [`beni-wakeup`](beni-wakeup) | `/blackbox/opt/bin/beni-wakeup` | Choreographed 50 Hz morning wake-up, tall stretch, and left/right side-lean routine over arbitrated `/cmd/rc/joystick` (`vel_x=0`, `pitch=0`) paired with `wakeup`/`stretch`/`settle` audio cues and battery SOC safety gate. |
 | [`beni-btn-daemon`](beni-btn-daemon) | `/blackbox/opt/bin/beni-btn-daemon` | Power-button multi-tap mode switcher watching `/dev/shm/md_bus_v2__data_key_event` (`source_id=0x05`, `rc_index=0xFF`): 2 taps toggle `beni-studio`, 3 taps toggle `desk-mode`, 1 tap untouched. |
+| [`beni-gesture-follow`](beni-gesture-follow) | `/blackbox/opt/bin/beni-gesture-follow` | Indoor X-Arms → Follow Me daemon watching COCO-17 pose (`/data/target/person_keypoints`), strictly gated on Ego Mode (`ego_active=1`), enforcing `nav_level=2` (OA + Auto Stair Climbing) + `max_speed <= 1.2 m/s` before firing `motion_id=132`. |
 | [`a350-power`](a350-power) | `/blackbox/opt/bin/a350-power` | Standalone A350 camera SoC power control (`off\|on\|status`) via Mondo's exact `libmd_peripheral` GPIO sequence (`gpio498/362/467/466`). |
 | [`desk-mode`](desk-mode) | `/blackbox/opt/bin/desk-mode` | Low-power SSH-accessible standby (`on [--deep]\|off\|status`). Drops heavy `/md` daemons, switches CPU/BPU/GPU/DDR to `powersave`, optionally powers off A350 (`--deep`). |
 | [`join-wifi`](join-wifi) | `/blackbox/opt/bin/join-wifi` | Joins home Wi-Fi STA on `wlan0` using `/blackbox/opt/etc/wifi.conf` (`0600`). |
@@ -22,6 +23,7 @@ Hardware-verified, reversible utilities for a [Latchkey](https://github.com/a-bi
 | [`init.d/15-wakeup-stretch.sh`](init.d/15-wakeup-stretch.sh) | `/blackbox/opt/init.d/15-wakeup-stretch.sh` | Opt-in non-blocking auto-stand & morning stretch hook on boot (gated by `/blackbox/opt/etc/enable_auto_wakeup`). |
 | [`init.d/20-net-sta-softap.sh`](init.d/20-net-sta-softap.sh) | `/blackbox/opt/init.d/20-net-sta-softap.sh` | Auto-joins home Wi-Fi (`wlan0`) + launches channel-synced SoftAP (`wlan1` `192.168.7.1`) simultaneously, with post-settle guard and automatic fallback to standalone SoftAP when away from home. |
 | [`init.d/30-btn-daemon.sh`](init.d/30-btn-daemon.sh) | `/blackbox/opt/init.d/30-btn-daemon.sh` | Autostarts `beni-btn-daemon` on boot for power-button double-tap (`beni-studio`) and triple-tap (`desk-mode`) control. |
+| [`init.d/35-gesture-follow.sh`](init.d/35-gesture-follow.sh) | `/blackbox/opt/init.d/35-gesture-follow.sh` | Opt-in autostart for `beni-gesture-follow` (gated by `/blackbox/opt/etc/enable_gesture_follow`). |
 
 ## Quick Install
 
