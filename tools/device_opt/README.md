@@ -7,6 +7,7 @@ Hardware-verified, reversible utilities for a [Latchkey](https://github.com/a-bi
 | File | Install Path on Beni | Purpose |
 | :--- | :--- | :--- |
 | [`beni-soc.c`](beni-soc.c) | `/blackbox/opt/bin/beni-soc` | Zero-dep C battery telemetry reader (`/dev/shm/md_bus_v2__data_pmu_data`), auto-detects both `V26.11` (`hdr=0x180`) and `V26.12` (`hdr=0x2c0`). |
+| [`beni-led`](beni-led) | `/blackbox/opt/bin/beni-led` | Direct 14-pixel SK6812 RGBW eye LED controller (2-3-2 hex flower eyes: `solid`, `eyes`, `pulse`, `spin`, `scan`, `csv`, `retint`, and `md_sys` `/cmd/led/effect_ctrl`). |
 | [`a350-power`](a350-power) | `/blackbox/opt/bin/a350-power` | Standalone A350 camera SoC power control (`off\|on\|status`) via Mondo's exact `libmd_peripheral` GPIO sequence (`gpio498/362/467/466`). |
 | [`desk-mode`](desk-mode) | `/blackbox/opt/bin/desk-mode` | Low-power SSH-accessible standby (`on [--deep]\|off\|status`). Drops heavy `/md` daemons, switches CPU/BPU/GPU/DDR to `powersave`, optionally powers off A350 (`--deep`). |
 | [`join-wifi`](join-wifi) | `/blackbox/opt/bin/join-wifi` | Joins home Wi-Fi STA on `wlan0` using `/blackbox/opt/etc/wifi.conf` (`0600`). |

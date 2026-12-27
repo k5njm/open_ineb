@@ -58,7 +58,15 @@ Community hardware reference compiled from official firmware analysis (`V26.10.2
 - **Wi-Fi:** Dual-mode AP (`wlan1`, `192.168.7.1`, `dnsmasq`) and Station (`wlan0`) mode. Radio supports **simultaneous STA + SoftAP on the same channel** (`managed <= 1, AP <= 1, #channels <= 1`) using `/md/deps/hostapd/bin/hostapd`. Measured Wi-Fi 6 SSH throughput ~14 MB/s (`573.5 Mbps` PHY).
 - **BLE:** Provisioning & status GATT service (`0000FFF0..FFF3`, `0100FFF0..FFF3`).
 - **UWB:** Ultra-wideband localization paired with the Motion Tracker remote (`uwb_robot.bin`, `md_uwb_loc_config.json`).
-- **Audio:** 6-channel mic array + 1 W 8 Ω MD20N speaker driven by an **Awinic AW88166** smart PA (`i2c-1` `0x35`, ALSA `hw:1,1`), 48 kHz 20 ms Opus intercom pipeline (`md_audio`).
+- **Audio (`card 1: duplexaudio`):**
+  - **Mic array (`hw:1,0` `archband-pdm-dai`, 6-ch 48 kHz `S24_3LE`):** 3 active PDM mics on channels `[0, 2, 4]` arranged in a 43 mm triangle for DOA sound-source localization (`ssl`), fed through **hardware-loopback WebRTC AEC3** (using `hw:1,1` capture `pcmC1D1c` AW88166 post-SKTune feedback) + Speex denoise. `md_audio` publishes continuous **16 kHz AEC-cancelled mono Opus** (20 ms / 128 kbps frames) into `/dev/shm/md_bus_v2__data_audio_capture__opus` (offset `128`, `u16` length at offset `96`).
+  - **Speaker (`hw:1,1` **Awinic AW88166** smart PA, 48 kHz 2-ch `S32_LE`, 1 W 8 Ω MD20N):** Held directly by `md_audio` at runtime; play WAV files through live `md_audio` (keeping AEC3 intact) via `/cmd/audio/play_file_req` (`/md/bin/test_audio_file_player play -p /tmp/<file>.wav`, auto-resamples 24/44.1 kHz) or stream live 20 ms Opus via `/data/audio/playback_data` (`1032 B` C struct, auto-detects 8/16/24/48 kHz).
+- **Eye LEDs (14× SK6812 RGBW on `/dev/spidev5.0` @ 6.4 MHz, owned by `md_sys`):**
+  - Two **2-3-2 hexagonal flower eyes** wired in a serpentine reverse-S (looking at Beni from the front):
+    - **Viewer's Left Eye (`0..6`):** top `[6, 5]`, middle `[2, 3, 4]` (`3` = center), bottom `[1, 0]` (`0` = bottom-right).
+    - **Viewer's Right Eye (`7..13`):** top `[13, 12]`, middle `[9, 10, 11]` (`10` = center), bottom `[8, 7]` (`7` = bottom-right).
+    - True clockwise outer ring: `[6, 5, 4, 0, 1, 2]` and `[13, 12, 11, 7, 8, 9]`.
+  - Pixel format: `uint32 = 0xRRGGBBWW` (`W` = warm white diode). Live per-pixel control via `/cmd/led/ctrl_oneway` (`112 B`), and native CSV animation playback (`/md/etc/led_*.csv`, 20 ms/frame) via `/cmd/led/effect_ctrl` (`176 B`, actions `0=play_csv`, `1=stop`, `2=pause`, `3=resume`, `4=heartbeat`). See `tools/device_opt/beni-led`.
 - **LTE:** SIMCom SIM7600G-M11 modem firmware ships as module `0x0800`. It's unconfirmed whether the modem is internal or an optional accessory.
 
 ### 4.1 Motion Tracker UWB Link
