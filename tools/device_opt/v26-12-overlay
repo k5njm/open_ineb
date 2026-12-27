@@ -1,12 +1,67 @@
 #!/bin/bash
 # Reversible V26.12.22.61 writable /md overlay manager (zero partition/eFuse changes).
-# Usage: v26-12-overlay {start|stop|status} [--no-net]
+# Usage: v26-12-overlay {mount-only|start|stop|status} [--no-net]
 set -u
 
 IMG="/blackbox/overlays/v26_12_custom_md.img"
 VER_FILE="/blackbox/overlays/v26_12_etc_version"
 NO_NET=0
 [ "${2:-}" = "--no-net" ] && NO_NET=1
+
+is_overlay_mounted() {
+    mount | grep -q "^/dev/loop.* on /md " && mount | grep -q " on /etc/version "
+}
+
+configure_hardware_init() {
+    # Match stock S99md_app_startup.sh hardware setup (needed on fast single-boot
+    # where stock S99md_app_startup.sh self-skips via lz100-mondo-check).
+    if command -v test_pwm.sh >/dev/null 2>&1; then
+        test_pwm.sh set -t pwm2 -c 0 -f 200 -d 100 >/dev/null 2>&1 || true
+    fi
+    for trip in /sys/class/thermal/thermal_zone0/trip_point_0_temp \
+                /sys/class/thermal/thermal_zone1/trip_point_1_temp; do
+        if [ -w "$trip" ]; then
+            cur=$(cat "$trip" 2>/dev/null || true)
+            if [ "$cur" = "95000" ]; then
+                printf '102000\n' > "$trip" 2>/dev/null || true
+            fi
+        fi
+    done
+}
+
+mount_overlay() {
+    [ -f "$IMG" ] || { echo "Missing $IMG" >&2; exit 1; }
+    [ -f "$VER_FILE" ] || { echo "Missing $VER_FILE" >&2; exit 1; }
+    if is_overlay_mounted; then
+        return 0
+    fi
+    while mount | grep -q "^/dev/loop.* on /md "; do
+        if ! umount /md; then
+            echo "[v26-12-overlay] ERROR: failed to unmount existing /md loop mount" >&2
+            exit 1
+        fi
+    done
+    if mount | grep -q " on /etc/version "; then
+        if ! umount /etc/version; then
+            echo "[v26-12-overlay] ERROR: failed to unmount existing /etc/version mount" >&2
+            exit 1
+        fi
+    fi
+
+    sysctl -w net.core.wmem_max=1048576 net.core.rmem_max=1048576 >/dev/null 2>&1 || true
+    if ! mount --bind "$VER_FILE" /etc/version; then
+        echo "[v26-12-overlay] ERROR: failed to bind-mount $VER_FILE on /etc/version" >&2
+        exit 1
+    fi
+    if ! mount -t ext4 -o loop,rw,relatime "$IMG" /md; then
+        echo "[v26-12-overlay] ERROR: failed to mount $IMG on /md; rolling back /etc/version" >&2
+        umount /etc/version 2>/dev/null || true
+        exit 1
+    fi
+    # Clear cached boot_id so V26.12 md_upgrade refreshes [X5Core] version cleanly
+    rm -f /blackbox/upgrade/.boot_id 2>/dev/null || true
+    echo "[v26-12-overlay] Mounted writable $IMG on /md and V26.12 /etc/version"
+}
 
 ensure_net() {
     [ "$NO_NET" -eq 1 ] && return 0
@@ -35,49 +90,84 @@ ensure_net() {
     fi
 }
 
+wait_param_center() {
+    local i=0
+    while [ "$i" -lt 40 ]; do
+        if pidof md_sys >/dev/null 2>&1 && [ -S /run/md_param_center.sock ]; then
+            return 0
+        fi
+        i=$((i + 1))
+        sleep 0.2
+    done
+    return 1
+}
+
 start_overlay() {
     [ -f "$IMG" ] || { echo "Missing $IMG" >&2; exit 1; }
     [ -f "$VER_FILE" ] || { echo "Missing $VER_FILE" >&2; exit 1; }
-    echo "[v26-12-overlay] Stopping /md stack..."
-    /usr/bin/mdctl.sh stop --all >/dev/null 2>&1 || true
-    killall -9 md_usbd 2>/dev/null || true
-    sleep 2
-    rm -f /dev/shm/md_bus_* 2>/dev/null || true
 
-    while mount | grep -q "^/dev/loop.* on /md "; do
-        if ! umount /md; then
-            echo "[v26-12-overlay] ERROR: failed to unmount existing /md loop mount" >&2
-            exit 1
-        fi
-    done
-    if mount | grep -q " on /etc/version "; then
-        if ! umount /etc/version; then
-            echo "[v26-12-overlay] ERROR: failed to unmount existing /etc/version mount" >&2
-            exit 1
+    # Only stop existing /md daemons if any app daemons (beyond V26.12 md_usbd) are running
+    # OR if we are switching mounts from stock V26.11 -> V26.12.
+    # On fast cold single-boot (mount-only already ran before S98usb_host), zero /md app
+    # daemons are running and V26.12 md_usbd is already up, so this is skipped completely.
+    if ! is_overlay_mounted || pidof md_sys md_control md_camera md_netmanager >/dev/null 2>&1; then
+        if pgrep -f '^/md/bin/md_' >/dev/null 2>&1; then
+            echo "[v26-12-overlay] Stopping existing /md stack..."
+            /usr/bin/mdctl.sh stop --all >/dev/null 2>&1 || true
+            killall -9 md_usbd 2>/dev/null || true
+            sleep 1
+            rm -f /dev/shm/md_bus_* /run/md_param_center.sock 2>/dev/null || true
         fi
     fi
 
-    sysctl -w net.core.wmem_max=1048576 net.core.rmem_max=1048576 >/dev/null 2>&1 || true
-    if ! mount --bind "$VER_FILE" /etc/version; then
-        echo "[v26-12-overlay] ERROR: failed to bind-mount $VER_FILE on /etc/version" >&2
-        exit 1
+    if ! is_overlay_mounted; then
+        mount_overlay
     fi
-    if ! mount -t ext4 -o loop,rw,relatime "$IMG" /md; then
-        echo "[v26-12-overlay] ERROR: failed to mount $IMG on /md; rolling back /etc/version" >&2
-        umount /etc/version 2>/dev/null || true
-        exit 1
-    fi
-    # Clear cached boot_id so V26.12 md_upgrade refreshes [X5Core] version cleanly
-    rm -f /blackbox/upgrade/.boot_id 2>/dev/null || true
 
-    echo "[v26-12-overlay] Mounted writable $IMG on /md and V26.12 /etc/version"
-    /etc/init.d/S98usb_host start >/dev/null 2>&1 || true
-    sleep 1
+    configure_hardware_init
+
+    if ! pidof md_usbd >/dev/null 2>&1; then
+        /etc/init.d/S98usb_host start >/dev/null 2>&1 || true
+    fi
+
+    # Launch V26.12 apps in true parallel (matching stock S99md_app_startup.sh):
+    # NOTE: mdctl.sh autostart runs lz100-mondo-check when MONDO_PROFILE=1, and
+    # mdctl.sh start --all is serial. Fanning out mdctl.sh start <app> in parallel
+    # over /md/etc/.config/md_app_autostart.conf preserves exact CPU affinity,
+    # runtime IRQ layout (via md_control), and PID files without double-booting!
+    TIMELINE="/run/md_startup_timeline"
+    log_ts() {
+        printf '%s %s\n' "$(awk '{print $1}' /proc/uptime)" "$1" >> "$TIMELINE" 2>/dev/null || true
+    }
+    : > "$TIMELINE" 2>/dev/null || true
+    log_ts "v26_12_mount_done"
+
+    export MD_APP_AUTOSTART_CONFIG=/md/etc/.config/md_app_autostart.conf
+    export LOGLEVEL=2
+
+    log_ts "v26_12_md_sys_start"
     /usr/bin/mdctl.sh start md_sys >/dev/null 2>&1 || true
-    sleep 1
-    /usr/bin/mdctl.sh start --all >/dev/null 2>&1 || true
-    /usr/bin/mdctl.sh start md_admin md_open >/dev/null 2>&1 || true
-    sleep 3
+    wait_param_center || sleep 1
+    log_ts "v26_12_param_center_ready"
+
+    log_ts "v26_12_autostart_begin"
+    if [ -f "$MD_APP_AUTOSTART_CONFIG" ]; then
+        PIDS=""
+        while IFS= read -r app || [ -n "$app" ]; do
+            case "$app" in
+                ""|"#"*|"md_sys") continue ;;
+            esac
+            [ -x "/md/bin/$app" ] || continue
+            /usr/bin/mdctl.sh start "$app" >/dev/null 2>&1 &
+            PIDS="$PIDS $!"
+        done < "$MD_APP_AUTOSTART_CONFIG"
+        for p in $PIDS; do
+            wait "$p" 2>/dev/null || true
+        done
+    else
+        /usr/bin/mdctl.sh start --all >/dev/null 2>&1 || true
+    fi
+    log_ts "v26_12_autostart_done"
     ensure_net
     echo "[v26-12-overlay] ACTIVE! ($(head -n2 /etc/version | tail -n1))"
 }
@@ -87,7 +177,7 @@ stop_overlay() {
     /usr/bin/mdctl.sh stop --all >/dev/null 2>&1 || true
     killall -9 md_usbd 2>/dev/null || true
     sleep 2
-    rm -f /dev/shm/md_bus_* 2>/dev/null || true
+    rm -f /dev/shm/md_bus_* /run/md_param_center.sock 2>/dev/null || true
     local rc=0
     while mount | grep -q "^/dev/loop.* on /md "; do
         if ! umount /md; then
@@ -107,8 +197,9 @@ stop_overlay() {
     fi
     rm -f /blackbox/upgrade/.boot_id 2>/dev/null || true
     /etc/init.d/S98usb_host start >/dev/null 2>&1 || true
-    /usr/bin/mdctl.sh start --all >/dev/null 2>&1 || true
-    sleep 3
+    export MD_AUTOSTART_MODE=parallel
+    /etc/init.d/S99md_app_startup.sh start >/dev/null 2>&1 || /usr/bin/mdctl.sh start --all >/dev/null 2>&1 || true
+    sleep 2
     ensure_net
     if [ "$rc" -ne 0 ]; then
         echo "[v26-12-overlay] ERROR: revert incomplete (rc=$rc); current version: $(head -n2 /etc/version | tail -n1)" >&2
@@ -129,8 +220,9 @@ status_overlay() {
 }
 
 case "${1:-status}" in
-    start)  start_overlay ;;
-    stop)   stop_overlay ;;
-    status) status_overlay ;;
-    *) echo "Usage: $0 {start|stop|status} [--no-net]" >&2; exit 2 ;;
+    mount-only) mount_overlay ;;
+    start)      start_overlay ;;
+    stop)       stop_overlay ;;
+    status)     status_overlay ;;
+    *) echo "Usage: $0 {mount-only|start|stop|status} [--no-net]" >&2; exit 2 ;;
 esac

@@ -1,0 +1,228 @@
+#!/blackbox/opt/bin/python3
+"""beni-btn-daemon — Power button multi-tap mode switcher for Beni (LZ110).
+
+Reads live PMU power-button click events directly from `/dev/shm/md_bus_v2__data_key_event`
+(zero-overhead SHM ring polling, filtering strictly on source_id=0x05 PMU and
+rc_index=0xFF chassis button so external UWB RC presses never trigger actions).
+
+Actions (1.45s inter-tap window — matches PMU's ~0.85s click debounce):
+  - 1 tap:  Ignored (leaves stock battery-pack LED check untouched)
+  - 2 taps: Toggle `beni-studio` (:8090 / :8443) + droid chirp + brief eye flash
+  - 3 taps: Toggle `desk-mode` (on / off) + droid chirp
+
+Logs to stdout/stderr (redirect to /tmp/beni_btn_daemon.log when run from init.d).
+"""
+
+from __future__ import annotations
+
+import os
+import signal
+import struct
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+SHM_KEY_EVENT = Path("/dev/shm/md_bus_v2__data_key_event")
+STUDIO_BIN = Path("/blackbox/opt/bin/beni-studio")
+DESK_BIN = Path("/blackbox/opt/bin/desk-mode")
+VOICE_BIN = Path("/blackbox/opt/bin/beni-droid-voice")
+LED_BIN = Path("/blackbox/opt/bin/beni-led")
+
+TAP_WINDOW_S = 1.45  # PMU emits short clicks at ~0.85-1.15s min cadence
+POLL_S = 0.04
+
+
+def log(msg: str) -> None:
+    ts = time.strftime("%Y-%m-%d %H:%M:%S")
+    print(f"[{ts}] [btn-daemon] {msg}", flush=True)
+
+
+def read_ring_header(path: Path) -> tuple[bytes, int, int, int, int] | None:
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return None
+    if len(raw) < 0x40:
+        return None
+    seq = struct.unpack_from("<Q", raw, 0)[0]
+    cap = struct.unpack_from("<I", raw, 0x10)[0]
+    stride = struct.unpack_from("<I", raw, 0x14)[0]
+    hdr = struct.unpack_from("<I", raw, 0x38)[0]
+    if cap == 0 or stride < 64 or hdr == 0 or hdr + cap * stride > len(raw):
+        return None
+    return raw, seq, cap, stride, hdr
+
+
+def is_pmu_power_click(slot: bytes) -> tuple[bool, int]:
+    """Return (is_chassis_power_click, pmu_ts_ms) from one md_bus_v2 key_event slot."""
+    if len(slot) < 60:
+        return False, 0
+    # Slot layout: [0..3]=meta, [4..7]=wire_magic (0x00010201), [8..11]=source_id,
+    # [12..15]=seq, [16..19]=body_len (24), [20..43]=timestamps,
+    # [44..67]=24B KeyEvent body (key_id @ +44, flags @ +48, ts_ms @ +52, rc_index @ +58)
+    magic = struct.unpack_from("<I", slot, 4)[0]
+    if magic != 0x00010201:
+        return False, 0
+    source_id = struct.unpack_from("<I", slot, 8)[0]
+    body_len = struct.unpack_from("<I", slot, 16)[0]
+    if source_id != 0x05 or body_len < 16:
+        return False, 0
+    key_id = struct.unpack_from("<H", slot, 44)[0]
+    pmu_ts_ms = struct.unpack_from("<I", slot, 52)[0]
+    rc_index = slot[58]
+    return (key_id == 1 and rc_index == 0xFF), pmu_ts_ms
+
+
+def play_sfx(style: str, volume: float = 0.65, wait: bool = False) -> None:
+    if not VOICE_BIN.exists():
+        return
+    try:
+        p = subprocess.Popen(
+            [str(VOICE_BIN), style, "--persona", "astromech", "--volume", f"{volume:.2f}"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        if wait:
+            p.wait(timeout=4)
+    except Exception:
+        pass
+
+
+def flash_eyes(color: str, duration: float = 0.6) -> None:
+    if not LED_BIN.exists():
+        return
+    try:
+        subprocess.Popen(
+            [str(LED_BIN), "solid", color, f"{duration:.2f}"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except Exception:
+        pass
+
+
+def is_proc_running(name: str) -> bool:
+    return subprocess.run(["pidof", name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+
+
+def toggle_studio() -> None:
+    if is_proc_running("beni-studio"):
+        log("Double-tap -> stopping beni-studio")
+        subprocess.run(["killall", "beni-studio"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        flash_eyes("amber", 0.5)
+        play_sfx("sleepy", 0.60)
+    else:
+        if not STUDIO_BIN.exists():
+            log(f"Double-tap -> {STUDIO_BIN} not installed")
+            play_sfx("negative", 0.65)
+            return
+        log("Double-tap -> starting beni-studio (:8090 / :8443)")
+        log_fh = open("/tmp/beni_studio.log", "ab")
+        subprocess.Popen(
+            [str(STUDIO_BIN), "--addr", ":8090", "--tls-addr", ":8443"],
+            stdin=subprocess.DEVNULL,
+            stdout=log_fh,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+        log_fh.close()
+        flash_eyes("cyan", 0.6)
+        play_sfx("affirmative", 0.65)
+
+
+def toggle_desk_mode() -> None:
+    if not DESK_BIN.exists():
+        log(f"Triple-tap -> {DESK_BIN} not installed")
+        play_sfx("negative", 0.65)
+        return
+    in_desk = not is_proc_running("md_control") and not is_proc_running("md_camera")
+    if in_desk:
+        log("Triple-tap -> exiting desk-mode (desk-mode off)")
+        flash_eyes("green", 0.6)
+        subprocess.run([str(DESK_BIN), "off"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        time.sleep(1.5)
+        play_sfx("wakeup", 0.65)
+    else:
+        log("Triple-tap -> entering desk-mode (desk-mode on)")
+        flash_eyes("blue", 0.6)
+        play_sfx("sleepy", 0.60, wait=True)
+        subprocess.run([str(DESK_BIN), "on"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def dispatch_taps(count: int) -> None:
+    if count == 1:
+        log("Single tap (ignored — stock battery check)")
+    elif count == 2:
+        toggle_studio()
+    elif count == 3:
+        toggle_desk_mode()
+    else:
+        log(f"Ignored {count}-tap sequence")
+
+
+def main() -> int:
+    running = True
+
+    def _stop(_sig, _frame) -> None:
+        nonlocal running
+        running = False
+
+    signal.signal(signal.SIGTERM, _stop)
+    signal.signal(signal.SIGINT, _stop)
+
+    # Wait for md_sys to create the key_event SHM ring
+    log("Waiting for /dev/shm/md_bus_v2__data_key_event ...")
+    ring = None
+    while running and ring is None:
+        ring = read_ring_header(SHM_KEY_EVENT)
+        if ring is None:
+            time.sleep(0.5)
+    if not running or ring is None:
+        return 0
+
+    _, last_seq, _, _, _ = ring
+    log(f"Watching chassis power button (initial seq={last_seq}, tap_window={TAP_WINDOW_S}s)")
+
+    tap_count = 0
+    last_tap_mono = 0.0
+    last_pmu_ts = -1
+
+    while running:
+        now = time.monotonic()
+        info = read_ring_header(SHM_KEY_EVENT)
+        if info is not None:
+            raw, seq, cap, stride, hdr = info
+            if seq < last_seq:
+                # Ring recreated (e.g. md_sys restart)
+                last_seq = seq
+            elif seq > last_seq:
+                # Clamp backlog in case of burst
+                start_s = max(last_seq + 1, seq - cap + 1)
+                for s in range(start_s, seq + 1):
+                    idx = (s - 1) % cap
+                    off = hdr + idx * stride
+                    ok, pmu_ts = is_pmu_power_click(raw[off : off + stride])
+                    if ok and pmu_ts != last_pmu_ts:
+                        last_pmu_ts = pmu_ts
+                        tap_count += 1
+                        last_tap_mono = now
+                        log(f"Power button tap #{tap_count} (seq={s}, pmu_ts={pmu_ts})")
+                last_seq = seq
+
+        if tap_count > 0 and (now - last_tap_mono) >= TAP_WINDOW_S:
+            count = tap_count
+            tap_count = 0
+            try:
+                dispatch_taps(count)
+            except Exception as exc:
+                log(f"ERROR dispatching {count} taps: {exc}")
+
+        time.sleep(POLL_S)
+
+    log("Exiting cleanly.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

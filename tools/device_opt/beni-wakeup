@@ -1,0 +1,309 @@
+#!/blackbox/opt/bin/python3
+"""beni-wakeup — Choreographed morning wake-up, tall stretch, and side-to-side routine for Beni.
+
+Publishes 50 Hz arbitrated 56-byte `/cmd/rc/joystick` frames through `md_function_v2`
+(keeping `vel_x = 0`, `yaw = 0`, and `pitch = 0` so the inverted pendulum stays planted
+in place with zero forward creep!) paired with warm astromech wake-up audio cues.
+
+Sequence (~8.5 s):
+  1. Play warm `wakeup` astromech chime while transitioning cleanly to Active/Stand.
+  2. Settle balanced stance (ch5 = 16 mid height, roll = 0).
+  3. Stretch tall (ch5 = 16 -> 31) with cozy `stretch` sound.
+  4. Lean/stretch left (roll -> -0.22 rad) and right (roll -> +0.22 rad) while tall.
+  5. Settle back down into relaxed neutral standing height (ch5 = 16) + `settle` chirp.
+
+Usage:
+  beni-wakeup                  Run full wake-up + stretch choreography
+  beni-wakeup --stand-only     Stand up cleanly without the side-to-side stretch
+  beni-wakeup --no-audio       Skip droid voice SFX
+  beni-wakeup --dry-run        Validate battery/service safety gates without moving
+"""
+
+from __future__ import annotations
+
+import argparse
+import math
+import os
+import re
+import struct
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+HZ = 50.0
+DT = 1.0 / HZ
+
+
+def clamp(v: float, lo: float, hi: float) -> float:
+    return max(lo, min(hi, v))
+
+
+def smoothstep(t: float) -> float:
+    x = clamp(t, 0.0, 1.0)
+    return 0.5 - 0.5 * math.cos(math.pi * x)
+
+
+def pack_rc_joystick_word(
+    *,
+    height_ch5: float = 16.0,
+    roll_rad: float = 0.0,
+    pitch_rad: float = 0.0,
+    vel_x: float = 0.0,
+    yaw_rate: float = 0.0,
+    gimbal_yaw: float = 0.0,
+    max_speed: int = 0,
+    nav_flag: int = 0,
+    islock: int = 0,
+    ispause: int = 0,
+) -> int:
+    """Pack official Beni-SDK 64-bit /cmd/rc/joystick word."""
+    ch0 = int(round(1000.0 + clamp(vel_x, -1.0, 1.0) * 1000.0))
+    ch1 = int(round(1000.0 - clamp(yaw_rate, -1.0, 1.0) * 1000.0))
+    ch2 = int(round(1000.0 + clamp(gimbal_yaw, -1.0, 1.0) * 1000.0))
+    ch3 = int(round(31.0 + clamp(pitch_rad / 0.35, -1.0, 1.0) * 31.0))
+    ch4 = int(round(31.0 + clamp(roll_rad / 0.35, -1.0, 1.0) * 31.0))
+    ch5 = int(round(clamp(height_ch5, 0.0, 31.0)))
+
+    w = 0
+    w |= (ch0 & 0x7FF) << 0
+    w |= (ch1 & 0x7FF) << 11
+    w |= (ch2 & 0x7FF) << 22
+    w |= (ch3 & 0x3F) << 33
+    w |= (ch4 & 0x3F) << 39
+    w |= (ch5 & 0x1F) << 45
+    w |= (max_speed & 0x3) << 54
+    w |= (nav_flag & 0x3) << 56
+    if ispause:
+        w |= 1 << 58
+    if islock:
+        w |= 1 << 59
+    return w
+
+
+def build_rc_joystick_packet(seq: int, word: int) -> bytes:
+    mono_ns = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
+    real_ns = time.time_ns()
+    return struct.pack(
+        "<4BIIIQQQQQ",
+        0x01, 0x02, 0x01, 0x00,
+        0x00000309,
+        seq & 0xFFFFFFFF,
+        0x10,
+        mono_ns,
+        real_ns,
+        real_ns,
+        0,
+        word,
+    )
+
+
+def build_md_env() -> dict[str, str]:
+    env = dict(os.environ)
+    libs = ["/md/lib", "/usr/hobot/lib"]
+    deps = Path("/md/deps")
+    if deps.is_dir():
+        libs.extend(str(p) for p in sorted(deps.glob("*/lib")) if p.is_dir())
+    if env.get("LD_LIBRARY_PATH"):
+        libs.append(env["LD_LIBRARY_PATH"])
+    env["LD_LIBRARY_PATH"] = ":".join(libs)
+    return env
+
+
+def is_daemon_running(name: str) -> bool:
+    needle = f"/md/bin/{name}"
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            cmd = (entry / "cmdline").read_bytes().decode("utf-8", errors="ignore").split("\x00")[0]
+            if cmd == needle or Path(cmd).name == name:
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def read_shm_seq(path: str) -> int:
+    try:
+        with open(path, "rb") as f:
+            raw = f.read(8)
+        if len(raw) == 8:
+            return struct.unpack_from("<Q", raw, 0)[0]
+    except OSError:
+        pass
+    return 0
+
+
+def check_safety(min_soc: int = 15, wait_s: float = 0.0) -> tuple[bool, str]:
+    deadline = time.monotonic() + max(0.0, wait_s)
+    required = ("md_sys", "md_control", "md_function_v2")
+    while True:
+        missing = [p for p in required if not is_daemon_running(p)]
+        # Also wait until md_function_v2 has finished loading all ONNX/MNN models and its
+        # 50 Hz /cmd/control/ctrl_cmd loop is actively ticking (seq >= 35, ~0.7 s online).
+        ctrl_seq = read_shm_seq("/dev/shm/md_bus_v2__cmd_control_ctrl__cmd")
+        if not missing and ctrl_seq >= 35:
+            break
+        if time.monotonic() >= deadline:
+            if missing:
+                return False, f"required daemon(s) not running: {', '.join(missing)}"
+            return False, f"md_function_v2 control loop not ready yet (ctrl_cmd seq={ctrl_seq})"
+        time.sleep(0.25)
+
+    soc_bin = Path("/blackbox/opt/bin/beni-soc")
+    if soc_bin.exists():
+        try:
+            out = subprocess.check_output([str(soc_bin)], text=True, timeout=3)
+            m = re.search(r"SOC:\s*(\d+)%", out)
+            if m:
+                soc = int(m.group(1))
+                if soc < min_soc:
+                    return False, f"battery SOC {soc}% < minimum {min_soc}%"
+        except Exception:
+            pass
+    return True, "ok"
+
+
+def play_sfx_async(style: str, volume: float = 0.65, enabled: bool = True) -> subprocess.Popen | None:
+    if not enabled:
+        return None
+    voice_bin = Path("/blackbox/opt/bin/beni-droid-voice")
+    if not voice_bin.exists():
+        return None
+    try:
+        return subprocess.Popen(
+            [str(voice_bin), style, "--persona", "astromech", "--volume", f"{volume:.2f}"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except Exception:
+        return None
+
+
+class RcPublisher:
+    def __init__(self) -> None:
+        self.seq = 1
+        self.proc = subprocess.Popen(
+            [
+                "/md/bin/md_busmon",
+                "topic",
+                "publish",
+                "-t",
+                "/cmd/rc/joystick",
+                "--stdin-hex",
+                "--on-full",
+                "drop",
+            ],
+            env=build_md_env(),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+
+    def send(self, *, height_ch5: float = 16.0, roll_rad: float = 0.0, islock: int = 0) -> None:
+        assert self.proc.stdin is not None
+        word = pack_rc_joystick_word(height_ch5=height_ch5, roll_rad=roll_rad, max_speed=0, islock=islock)
+        pkt = build_rc_joystick_packet(self.seq, word)
+        self.seq += 1
+        self.proc.stdin.write((pkt.hex() + "\n").encode())
+        self.proc.stdin.flush()
+
+    def close(self) -> None:
+        try:
+            if self.proc.stdin is not None:
+                self.proc.stdin.close()
+            self.proc.wait(timeout=2)
+        except Exception:
+            self.proc.kill()
+
+
+def run_segment(
+    pub: RcPublisher,
+    dur_s: float,
+    fn,
+) -> None:
+    steps = max(1, int(round(dur_s * HZ)))
+    t0 = time.monotonic()
+    for i in range(steps):
+        u = i / float(max(1, steps - 1)) if steps > 1 else 1.0
+        h, roll, lock = fn(u)
+        pub.send(height_ch5=h, roll_rad=roll, islock=lock)
+        target = t0 + (i + 1) * DT
+        rem = target - time.monotonic()
+        if rem > 0:
+            time.sleep(rem)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Choreographed wake-up & morning stretch routine for Beni.")
+    ap.add_argument("--stand-only", action="store_true", help="Stand up smoothly without the side-to-side stretch")
+    ap.add_argument("--no-audio", action="store_true", help="Run silently without droid voice SFX")
+    ap.add_argument("--volume", type=float, default=0.65, help="SFX volume 0.0..1.0 (default 0.65)")
+    ap.add_argument("--min-soc", type=int, default=15, help="Minimum battery SOC%% to allow stand-up (default 15)")
+    ap.add_argument("--wait", type=float, default=25.0, help="Seconds to wait for control loop readiness on boot (default 25)")
+    ap.add_argument("--force", action="store_true", help="Bypass minimum SOC safety gate")
+    ap.add_argument("--dry-run", action="store_true", help="Check safety gates and exit without moving")
+    args = ap.parse_args()
+
+    ok, reason = check_safety(min_soc=0 if args.force else args.min_soc, wait_s=args.wait)
+    if not ok:
+        print(f"[beni-wakeup] Refused: {reason}", file=sys.stderr)
+        return 1
+    if args.dry_run:
+        print("[beni-wakeup] Dry-run safety gates passed.")
+        return 0
+
+    audio_on = not args.no_audio
+    sfx_procs: list[subprocess.Popen] = []
+
+    def fire_sfx(style: str, vol_scale: float = 1.0) -> None:
+        p = play_sfx_async(style, volume=clamp(args.volume * vol_scale, 0.0, 1.0), enabled=audio_on)
+        if p is not None:
+            sfx_procs.append(p)
+
+    pub = RcPublisher()
+    try:
+        # 1. Play warm wake-up chime + clean lock-edge -> Stand transition
+        # Full cold-boot stand-up (MotorReset -> PreStandCheck -> JointPosCtrl -> NetControl -> reset_verify)
+        # takes ~3.53 s; hold 4.0 s at neutral so Beni is fully upright before stretching.
+        fire_sfx("wakeup", 1.0)
+        run_segment(pub, 0.14, lambda _u: (16.0, 0.0, 1))
+        run_segment(pub, 4.00, lambda _u: (16.0, 0.0, 0))
+
+        if not args.stand_only:
+            # 2. Big tall morning stretch (ch5: 16 -> 31) + cozy stretch sound
+            fire_sfx("stretch", 0.90)
+            run_segment(pub, 1.00, lambda u: (16.0 + 15.0 * smoothstep(u), 0.0, 0))
+            run_segment(pub, 0.40, lambda _u: (31.0, 0.0, 0))
+
+            # 3. Lean/stretch to the left while tall
+            max_roll = 0.28
+            run_segment(pub, 0.55, lambda u: (30.0, -max_roll * smoothstep(u), 0))
+            run_segment(pub, 0.45, lambda _u: (30.0, -max_roll, 0))
+            run_segment(pub, 0.45, lambda u: (30.0, -max_roll * (1.0 - smoothstep(u)), 0))
+
+            # 4. Lean/stretch to the right while tall
+            fire_sfx("thinking", 0.70)
+            run_segment(pub, 0.55, lambda u: (30.0, max_roll * smoothstep(u), 0))
+            run_segment(pub, 0.45, lambda _u: (30.0, max_roll, 0))
+            run_segment(pub, 0.45, lambda u: (30.0, max_roll * (1.0 - smoothstep(u)), 0))
+
+            # 5. Smoothly settle back down to relaxed neutral standing pose + settle chirp
+            fire_sfx("settle", 0.90)
+            run_segment(pub, 0.90, lambda u: (30.0 - 14.0 * smoothstep(u), 0.0, 0))
+            run_segment(pub, 0.40, lambda _u: (16.0, 0.0, 0))
+    finally:
+        pub.close()
+        for p in sfx_procs:
+            try:
+                p.wait(timeout=3)
+            except Exception:
+                pass
+
+    print("[beni-wakeup] Wake-up choreography complete.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

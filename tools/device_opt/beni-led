@@ -26,7 +26,9 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import gzip
 import math
+import os
 import struct
 import subprocess
 import sys
@@ -175,6 +177,272 @@ def cmd_scale_csv(src: Path, dst: Path, factor: float) -> None:
     print(f"Scaled {len(out_lines)} frames from {src} -> {dst} (factor={factor:.2f})")
 
 
+def generate_dizzy_frames(
+    num_frames: int = 270,
+    frame_ms: int = 20,
+    brightness: float = 1.0,
+    revs: float = 3.0,
+) -> list[list[int]]:
+    """Generate a seamless dizzy counter-rotating RGB 3-pixel diagonal spinner.
+
+    Starting geometry (looking at Beni from the front):
+      G -       ([6]=G, [5]=-)
+     - R -      ([2]=-, [3]=R, [4]=-)
+      - B       ([1]=-, [0]=B)
+    Left eye (0..6) rotates clockwise; right eye (7..13) rotates counter-clockwise
+    with smooth sub-step angular blending and a slight dizzy speed wobble.
+    """
+    ring = [6, 5, 4, 0, 1, 2]  # CW outer ring offsets (0..6 and +7 for 7..13)
+    c_green = scale_color(0x00E82000, brightness)
+    c_red = scale_color(0xF0100000, brightness)
+    c_blue = scale_color(0x0038FF00, brightness)
+
+    def add_rgbw(a: int, b: int) -> int:
+        r = min(255, ((a >> 24) & 0xFF) + ((b >> 24) & 0xFF))
+        g = min(255, ((a >> 16) & 0xFF) + ((b >> 16) & 0xFF))
+        bl = min(255, ((a >> 8) & 0xFF) + ((b >> 8) & 0xFF))
+        w = min(255, (a & 0xFF) + (b & 0xFF))
+        return (r << 24) | (g << 16) | (bl << 8) | w
+
+    def render_eye(pos: float, red_lvl: float, direction: int) -> list[int]:
+        eye = [0] * 7
+        eye[3] = scale_color(c_red, red_lvl)
+        for base_pos, col in ((pos, c_green), (pos + 3.0, c_blue)):
+            p = base_pos % 6.0
+            i0 = int(math.floor(p)) % 6
+            frac = p - math.floor(p)
+            i1 = (i0 + 1) % 6
+            # Crisp bar with smooth crossfade + subtle motion-blur tail
+            w0 = math.cos(frac * math.pi * 0.5) ** 1.3
+            w1 = math.sin(frac * math.pi * 0.5) ** 1.3
+            eye[ring[i0]] = add_rgbw(eye[ring[i0]], scale_color(col, w0))
+            eye[ring[i1]] = add_rgbw(eye[ring[i1]], scale_color(col, w1))
+            trail = (i0 - direction) % 6
+            eye[ring[trail]] = add_rgbw(eye[ring[trail]], scale_color(col, 0.14 * w0))
+        return eye
+
+    # Default 3 full revolutions over 270 frames (5.4s = ~0.55 rev/s, ~1/3 zippy speed)
+    # with a gentle 1-cycle dizzy speed wobble
+    frames: list[list[int]] = []
+    for k in range(num_frames):
+        u = k / float(num_frames)
+        wobble = 0.25 * math.sin(2.0 * math.pi * u)
+        angle_steps = 6.0 * (revs * u + wobble / (2.0 * math.pi))
+        red_lvl = 0.78 + 0.22 * math.sin(2.0 * math.pi * 2.0 * u)
+        left_eye = render_eye(angle_steps, red_lvl, +1)
+        right_eye = render_eye(-angle_steps, red_lvl, -1)
+        frames.append(left_eye + right_eye)
+    return frames
+
+
+def cmd_write_dizzy_csv(
+    dst: Path, num_frames: int = 270, frame_ms: int = 20, brightness: float = 1.0, revs: float = 3.0
+) -> None:
+    frames = generate_dizzy_frames(num_frames=num_frames, frame_ms=frame_ms, brightness=brightness, revs=revs)
+    lines = [f"{frame_ms}," + ",".join(f"{px:08X}" for px in fr) for fr in frames]
+    dst.write_text("\n".join(lines) + "\n")
+    print(f"Wrote {len(lines)} frames ({len(lines) * frame_ms / 1000.0:.2f}s loop, {revs:.1f} revs) -> {dst}")
+
+
+def generate_eyelids_frames(
+    num_frames: int = 300,
+    frame_ms: int = 20,
+    color: int = 0x180600D0,
+    brightness: float = 1.0,
+) -> list[list[int]]:
+    """Generate a warm, organic 'sleepy eyelids opening from a dim pupil' boot animation.
+
+    Physical 2-3-2 hex eye rows (looking at Beni from the front):
+      Top lid:    [6, 5]     and [13, 12]
+      Mid / Slit: [2, 3, 4]  and [9, 10, 11]  (3 & 10 = center pupils)
+      Bottom lid: [1, 0]     and [8, 7]
+    """
+    base = scale_color(color, brightness)
+
+    def ss(t: float) -> float:
+        x = max(0.0, min(1.0, t))
+        return 0.5 - 0.5 * math.cos(math.pi * x)
+
+    frames: list[list[int]] = []
+    total_s = num_frames * frame_ms / 1000.0
+    for k in range(num_frames):
+        t = k * frame_ms / 1000.0
+
+        # 1. Dim pupil fade-in (0.0 -> 1.1s), then full wake-up brightness (2.5 -> 4.2s)
+        if t < 1.1:
+            pupil = 0.28 * ss(t / 1.1)
+        elif t < 2.4:
+            pupil = 0.28 + 0.32 * ss((t - 1.1) / 1.3)
+        elif t < 4.2:
+            pupil = 0.60 + 0.38 * ss((t - 2.4) / 1.8)
+        else:
+            pupil = 0.98
+
+        # 2. Horizontal slit [2, 4] opens softly after pupil appears (1.0 -> 2.3s)
+        if t < 1.0:
+            side = 0.0
+        elif t < 2.3:
+            side = 0.26 * ss((t - 1.0) / 1.3)
+        elif t < 4.2:
+            side = 0.26 + 0.14 * ss((t - 2.3) / 1.9)
+        else:
+            side = 0.40
+
+        # 3. Bottom lid [1, 0] opens (2.7 -> 4.0s), top lid [6, 5] lifts slightly after (3.0 -> 4.4s)
+        bot = 0.24 * ss((t - 2.7) / 1.3) if t >= 2.7 else 0.0
+        top = 0.24 * ss((t - 3.0) / 1.4) if t >= 3.0 else 0.0
+
+        # 4. Two natural blinks: sleepy squint-blink @ 2.35s, crisp awake blink @ 5.25s
+        blink = 1.0
+        for b_center, b_half in ((2.35, 0.22), (min(5.25, total_s - 0.55), 0.14)):
+            d = abs(t - b_center)
+            if d < b_half:
+                # Dip smoothly down to a tiny warm slit (0.08) then reopen
+                blink = min(blink, 0.08 + 0.92 * ss(d / b_half))
+
+        # Subtle alive breathing on the wide-open phase
+        if t >= 4.2:
+            breath = 0.94 + 0.06 * math.sin(2.0 * math.pi * (t - 4.2) / 1.8)
+        else:
+            breath = 1.0
+
+        p_lvl = pupil * blink * breath
+        s_lvl = side * blink * breath
+        t_lvl = top * (blink ** 1.4) * breath
+        b_lvl = bot * (blink ** 1.4) * breath
+
+        eye = [
+            scale_color(base, b_lvl),  # 0 bottom-right
+            scale_color(base, b_lvl),  # 1 bottom-left
+            scale_color(base, s_lvl),  # 2 mid-left
+            scale_color(base, p_lvl),  # 3 center pupil
+            scale_color(base, s_lvl),  # 4 mid-right
+            scale_color(base, t_lvl),  # 5 top-right
+            scale_color(base, t_lvl),  # 6 top-left
+        ]
+        frames.append(eye + eye)
+    return frames
+
+
+def cmd_write_eyelids_csv(
+    dst: Path,
+    num_frames: int = 300,
+    frame_ms: int = 20,
+    color: int = 0x180600D0,
+    brightness: float = 1.0,
+) -> None:
+    frames = generate_eyelids_frames(num_frames=num_frames, frame_ms=frame_ms, color=color, brightness=brightness)
+    lines = [f"{frame_ms}," + ",".join(f"{px:08X}" for px in fr) for fr in frames]
+    dst.write_text("\n".join(lines) + "\n")
+    print(f"Wrote {len(lines)} frames ({len(lines) * frame_ms / 1000.0:.2f}s eyelids-opening) -> {dst}")
+
+
+def is_cool_white_pixel(r: int, g: int, b: int, w: int) -> bool:
+    """Detect stock cool-cyan/white eye pixels (W=0, B>=G>=R) while leaving
+    intentional saturated colors (red alerts, green/gold holiday, pure blue) untouched."""
+    if w != 0:
+        return False
+    mx = max(r, g, b)
+    if mx == 0:
+        return False
+    if b >= g - 2 and g >= r and (b - r) >= 1 and (r * 2.4 >= b or mx <= 8):
+        if mx > 12 and r == 0:
+            return False
+        return True
+    return False
+
+
+def find_mba_led_section(dec: bytes) -> tuple[int, int, int] | None:
+    """Locate the [u32 total_frames][u32 rle_count][rle_count * 59B] LED track inside an MBA1 payload."""
+    n = len(dec)
+    best: tuple[int, int, int] | None = None
+    for off in range(20, n - 67):
+        total_f, rle_n = struct.unpack_from("<II", dec, off)
+        if rle_n == 0 or rle_n > 20000 or total_f < rle_n or total_f > 200000:
+            continue
+        end = off + 8 + rle_n * 59
+        if end > n:
+            continue
+        r0 = dec[off + 8]
+        d0 = struct.unpack_from("<H", dec, off + 9)[0]
+        if r0 == 0 or d0 < 5 or d0 > 2000:
+            continue
+        tot = 0
+        ok = True
+        for i in range(rle_n):
+            eo = off + 8 + i * 59
+            rep = dec[eo]
+            dur = struct.unpack_from("<H", dec, eo + 1)[0]
+            if rep == 0 or dur < 5 or dur > 2000:
+                ok = False
+                break
+            tot += rep
+        if ok and tot == total_f:
+            if best is None or rle_n > best[2]:
+                best = (off, total_f, rle_n)
+    return best
+
+
+def cmd_retint_mba(target: Path, color: int, brightness: float = 1.0) -> None:
+    """Retint cool-white eye LED pixels inside one .mba file or an entire motions directory."""
+    col = scale_color(color, brightness)
+    tr = (col >> 24) & 0xFF
+    tg = (col >> 16) & 0xFF
+    tb = (col >> 8) & 0xFF
+    tw = col & 0xFF
+
+    paths = sorted(target.rglob("*.mba")) if target.is_dir() else [target]
+    modified = 0
+    total_px = 0
+    kept_px = 0
+
+    for p in paths:
+        raw = p.read_bytes()
+        if len(raw) < 16 or raw[:4] != b"MBA1":
+            continue
+        magic, ver, flags, ulen, clen = struct.unpack_from("<4sHHII", raw, 0)
+        try:
+            dec = bytearray(gzip.decompress(raw[16:]))
+        except Exception:
+            continue
+        if len(dec) != ulen:
+            continue
+        hit = find_mba_led_section(bytes(dec))
+        if hit is None:
+            continue
+        off, _tf, rle_n = hit
+        file_changed = 0
+        for i in range(rle_n):
+            eo = off + 8 + i * 59 + 3
+            for j in range(14):
+                po = eo + j * 4
+                r, g, b, w = dec[po], dec[po + 1], dec[po + 2], dec[po + 3]
+                if not (r | g | b | w):
+                    continue
+                if is_cool_white_pixel(r, g, b, w):
+                    t = max(r, g, b) / 255.0
+                    dec[po] = int(round(t * tr))
+                    dec[po + 1] = int(round(t * tg))
+                    dec[po + 2] = int(round(t * tb))
+                    dec[po + 3] = int(round(t * tw))
+                    file_changed += 1
+                else:
+                    kept_px += 1
+        if file_changed > 0:
+            gz = gzip.compress(bytes(dec), compresslevel=6)
+            out_bytes = struct.pack("<4sHHII", magic, ver, flags, len(dec), len(gz)) + gz
+            tmp = p.with_suffix(".mba.tmp")
+            tmp.write_bytes(out_bytes)
+            os.replace(tmp, p)
+            modified += 1
+            total_px += file_changed
+
+    print(
+        f"Retinted {modified}/{len(paths)} .mba files -> peak={col:08X} "
+        f"(cool_px={total_px}, preserved_color_px={kept_px})"
+    )
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Control Beni's 14 SK6812 RGBW eye LEDs.")
     ap.add_argument(
@@ -224,6 +492,20 @@ def main() -> int:
     p_sc.add_argument("dst", type=Path)
     p_sc.add_argument("factor", type=float, help="Brightness scale (0.0..1.0)")
 
+    p_dz = sub.add_parser("dizzy-csv", help="Generate dizzy counter-rotating RGB boot animation CSV")
+    p_dz.add_argument("dst", type=Path)
+    p_dz.add_argument("--frames", type=int, default=270, help="Frame count at 20ms/frame (default 270 = 5.4s loop)")
+    p_dz.add_argument("--revs", type=float, default=3.0, help="Full revolutions per loop (default 3.0)")
+
+    p_ey = sub.add_parser("eyelids-csv", help="Generate warm 'eyelids opening from dim pupil' boot animation CSV")
+    p_ey.add_argument("dst", type=Path)
+    p_ey.add_argument("--frames", type=int, default=300, help="Frame count at 20ms/frame (default 300 = 6.0s)")
+    p_ey.add_argument("--color", default="warm", help="Target eye color preset or RRGGBB[WW] hex (default warm)")
+
+    p_mba = sub.add_parser("retint-mba", help="Retint cool-white eye tracks inside .mba motion file(s)")
+    p_mba.add_argument("target", type=Path, help="Path to a .mba file or motions directory (e.g. /md/etc/motions)")
+    p_mba.add_argument("color", nargs="?", default="warm", help="Target eye color preset or RRGGBB[WW] hex (default warm)")
+
     p_eff = sub.add_parser("effect", help="Control md_sys native CSV effect engine (/cmd/led/effect_ctrl)")
     p_eff.add_argument("action", choices=("play", "stop", "pause", "resume"))
     p_eff.add_argument("path", nargs="?", default="/md/etc/led_daily.csv")
@@ -236,6 +518,15 @@ def main() -> int:
         return 0
     if args.cmd == "scale":
         cmd_scale_csv(args.src, args.dst, args.factor)
+        return 0
+    if args.cmd == "dizzy-csv":
+        cmd_write_dizzy_csv(args.dst, num_frames=args.frames, frame_ms=20, brightness=br, revs=args.revs)
+        return 0
+    if args.cmd == "eyelids-csv":
+        cmd_write_eyelids_csv(args.dst, num_frames=args.frames, frame_ms=20, color=parse_color(args.color), brightness=br)
+        return 0
+    if args.cmd == "retint-mba":
+        cmd_retint_mba(args.target, parse_color(args.color), brightness=br)
         return 0
 
     if args.cmd == "effect":

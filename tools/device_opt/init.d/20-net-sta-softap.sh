@@ -32,7 +32,7 @@ sync_softap_to_sta() {
     chmod 600 /tmp/hostapd_sync.conf
 
     killall hostapd 2>/dev/null || true
-    sleep 1
+    sleep 0.2
     ip addr add 192.168.7.1/24 dev wlan1 2>/dev/null || true
     ip link set wlan1 up 2>/dev/null || true
     if [ -x /md/deps/hostapd/bin/hostapd ]; then
@@ -65,11 +65,11 @@ connect_home_wifi() {
     /blackbox/opt/bin/join-wifi >/tmp/join_wifi_boot.log 2>&1 || true
     j=0
     GOT_IP=""
-    while [ $j -lt 18 ]; do
+    while [ $j -lt 90 ]; do
         GOT_IP=$(ip -4 addr show wlan0 2>/dev/null | awk '/inet /{print $2; exit}')
         [ -n "$GOT_IP" ] && break
         j=$((j + 1))
-        sleep 1
+        sleep 0.2
     done
     if [ -n "$GOT_IP" ]; then
         log "Connected to home Wi-Fi: wlan0=${GOT_IP}"
@@ -79,15 +79,15 @@ connect_home_wifi() {
     return 1
 }
 
-# Wait for final md_sys to finish its Wi-Fi/SoftAP init (up to 30s)
+# Wait for md_sys to finish its Wi-Fi/SoftAP init (up to 30s, 0.2s poll)
 i=0
-while [ $i -lt 30 ]; do
-    if [ -f /tmp/hostapd.conf ] && pidof md_sys >/dev/null 2>&1; then
-        sleep 5
+while [ $i -lt 150 ]; do
+    if [ -s /tmp/hostapd.conf ] && pidof hostapd >/dev/null 2>&1 && pidof md_sys >/dev/null 2>&1; then
+        sleep 0.3
         break
     fi
     i=$((i + 1))
-    sleep 1
+    sleep 0.2
 done
 
 if [ -f /tmp/hostapd.conf ]; then
@@ -102,8 +102,8 @@ fi
 connect_home_wifi
 RC=$?
 if [ "$RC" -eq 0 ]; then
-    # Guard against a late md_sys Wi-Fi reset within the next 12s
-    sleep 12
+    # Guard against a late md_sys Wi-Fi reset within the next 8s
+    sleep 8
     if ! ip -4 addr show wlan0 2>/dev/null | grep -q "inet "; then
         log "Detected late wlan0 bounce by md_sys — re-joining home Wi-Fi once..."
         connect_home_wifi || restore_standalone_softap

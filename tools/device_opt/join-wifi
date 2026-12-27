@@ -20,7 +20,7 @@ if [ -z "${WIFI_SSID:-}" ] || [ -z "${WIFI_PSK:-}" ]; then
 fi
 WIFI_COUNTRY="${WIFI_COUNTRY:-US}"
 
-killall hostapd 2>/dev/null || true
+killall hostapd wpa_supplicant udhcpc 2>/dev/null || true
 ip link set wlan1 down 2>/dev/null || true
 ip link set wlan0 up
 
@@ -40,7 +40,6 @@ EOF
 )
 chmod 600 /tmp/wpa_sta.conf
 
-killall wpa_supplicant udhcpc 2>/dev/null || true
-sleep 1
+sleep 0.2
 wpa_supplicant -B -t -i wlan0 -c /tmp/wpa_sta.conf -f /tmp/wpa_sta.log
 udhcpc -i wlan0 -b -q
