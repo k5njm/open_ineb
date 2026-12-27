@@ -725,10 +725,11 @@ function drawHorizon(ctx, w, h, rollDeg, pitchDeg, yawDeg, bodyRpy) {
   ctx.clip();
 
   ctx.translate(cx, cy);
-  ctx.rotate((-rollDeg * Math.PI) / 180.0);
+  ctx.rotate((rollDeg * Math.PI) / 180.0);
 
   // Horizon line (0 deg)
-  const y0 = pitchDeg * pxPerDeg;
+  const effPitch = -pitchDeg;
+  const y0 = effPitch * pxPerDeg;
   ctx.strokeStyle = 'rgba(52, 211, 153, 0.85)';
   ctx.lineWidth = 1.8;
   ctx.beginPath();
@@ -744,7 +745,7 @@ function drawHorizon(ctx, w, h, rollDeg, pitchDeg, yawDeg, bodyRpy) {
   ctx.textBaseline = 'middle';
   for (let deg = -30; deg <= 30; deg += 10) {
     if (deg === 0) continue;
-    const y = (pitchDeg - deg) * pxPerDeg;
+    const y = (effPitch - deg) * pxPerDeg;
     const halfW = deg % 20 === 0 ? 52 : 34;
     ctx.strokeStyle = deg > 0 ? 'rgba(56, 189, 248, 0.72)' : 'rgba(251, 191, 36, 0.72)';
     ctx.lineWidth = 1.3;

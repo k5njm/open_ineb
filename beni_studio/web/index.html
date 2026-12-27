@@ -705,9 +705,10 @@ function drawHorizon(ctx, w, h, rollDeg, pitchDeg, yawDeg, bodyRpy) {
   const cx = w * 0.5, cy = h * 0.5, pxPerDeg = h / 60.0;
   ctx.save();
   ctx.beginPath(); ctx.rect(w * 0.22, h * 0.16, w * 0.56, h * 0.68); ctx.clip();
-  ctx.translate(cx, cy); ctx.rotate((-rollDeg * Math.PI) / 180.0);
+  ctx.translate(cx, cy); ctx.rotate((rollDeg * Math.PI) / 180.0);
 
-  const y0 = pitchDeg * pxPerDeg;
+  const effPitch = -pitchDeg;
+  const y0 = effPitch * pxPerDeg;
   ctx.strokeStyle = 'rgba(52,211,153,0.85)'; ctx.lineWidth = 1.8;
   ctx.beginPath();
   ctx.moveTo(-w * 0.22, y0); ctx.lineTo(-26, y0);
@@ -717,7 +718,7 @@ function drawHorizon(ctx, w, h, rollDeg, pitchDeg, yawDeg, bodyRpy) {
   ctx.font = '600 11px ui-monospace, Menlo, monospace'; ctx.textBaseline = 'middle';
   for (let deg = -30; deg <= 30; deg += 10) {
     if (deg === 0) continue;
-    const y = (pitchDeg - deg) * pxPerDeg;
+    const y = (effPitch - deg) * pxPerDeg;
     const hw = deg % 20 === 0 ? 48 : 30;
     ctx.strokeStyle = deg > 0 ? 'rgba(56,189,248,0.72)' : 'rgba(251,191,36,0.72)';
     ctx.lineWidth = 1.3; ctx.setLineDash(deg < 0 ? [5,4] : []);
