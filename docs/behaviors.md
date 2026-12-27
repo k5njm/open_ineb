@@ -77,13 +77,41 @@ Beni has **no capacitive touch sensors** on his body or head. Instead, `md_contr
 
 ---
 
-## 4. Stock Audio, Voice Commands & `.mba` Motion Pools
+## 4. Stock Audio, Wake Word ("Beni"), Voice Commands & `.mba` Motion Pools
 
-- **Wake-Word Turn (`[WakeWordTurn]`):** `md_audio` runs a 3-stage wake-word model every 80 ms while in Ego Mode, passing sound direction to `md_function_v2` so Beni turns to face and lock gaze onto the speaker.
-- **Native Voice Commands (`V26.12` `/md/etc/voice_development.json` & `voice_bindings`):** `EN-US` and `ZH-CN` voice packages support 11 built-in commands: `jump`, `flip`, `flip_front`, `flip_back`, `flip_left`, `flip_right`, `come_here`, `follow_me` (`313` → `313/follow_me_start.mba` + `beni_follow_duet_313.wav` + `trail_tracking`), `trail_tracking` (`132`), `parallel_tracking` (`133`), and `stop_tracking` (`134`).
+### A. Always-On Wake Word (`"Beni"`) & Sound-Source Turn (`motion_id = 301`)
+While Beni is standing in Ego Mode (`ego_permission = 1`, not recording or in intercom), `md_audio` (`kws_engine.cpp`) continuously listens for his name (**`"Beni"`** / **`"Beni Beni"`**) with **no VAD gate in front of KWS**, processing every **`80 ms`** (`1280` samples @ 16 kHz) from the 6-mic → 1-ch **pre-AEC mono tap** (`input_gain: 4.0`):
+
+1. **3-Stage openWakeWord Pipeline on MNN 3.3.0 (`/md/etc/models/`):**
+   - `melspectrogram.mnn` (`[1, 1280]` → `[1, 1, 5, 32]`, normalized by `raw_mel / 10 + 2`)
+   - `embedding_model.mnn` (`[1, 76, 32, 1]` speech embeddings)
+   - **`BeniFocus275.mnn`** (`4.75 MB`, operating point in `/md/etc/md_audio_processing_config.json`: `trigger_threshold: 0.45`, `trigger_consecutive: 1`, `cooldown_ms: 500`, `publish_doa: true`, `wake_led: false`)
+2. **Sound-Source Localization (`SRP-PHAT DOA`) & `WakeWordTurn` (`301`):**
+   - When `BeniFocus275.mnn` crosses `0.45`, `md_audio` pairs the wake event with temporally supported `GCC-PHAT`/`SRP-PHAT` bearing evidence and publishes **`/status/audio/wake_word`** (`audio_voice_event`).
+   - `md_function_v2` responds with **`motion_id = 301`** (`301/X00000897.mba`, `X00000898.mba`, `X00000993.mba`), chirps, physically turns his head and body toward the speaker's bearing (`WakeWordTurn`), and starts a visual person lock.
+3. **Runtime Control & Self-Wake Guard (`/cmd/common/set_parameter_req`):**
+   - Because KWS consumes the **pre-AEC** mic tap (stock Beni only plays chirps/music and never speaks his own name), playing custom TTS audio containing *"Beni"* out of his rear-facing speaker can self-trigger `KWS-OWW` at `doa ≈ 170°` and spin him 180°.
+   - `md_audio` exposes live runtime parameters on `/cmd/common/set_parameter_req` (`184 B`, `module = 4`, `type = 2`, `len = 1`): `param_id = 5` (**`KWS_ENABLED`** `0/1`), `param_id = 6` (**`KWS_PUBLISH_DOA`** `0/1` — keeps voice commands active while suppressing the physical turn), and `param_id = 7` (`KWS_WAKE_LED`). Custom voice triggers (`beni-gesture-follow`) mute `KWS_ENABLED = 0` for the exact clip duration + `0.7 s` echo tail and restore it automatically.
+
+### B. Offline Post-Wake Voice Command ASR (`Vosk 0.3.45` Grammar)
+Immediately after wake, `md_audio` (`voice_command_runtime.cpp`) runs an offline **Vosk 0.3.45** grammar recognizer (`/md/ai_models/md-audio/lz_voice_command_recognizer.vosk_en_us_015_grammar.weights`, retaining all **152,217** English vocabulary symbols in a compacted `2.98 MB` `Gr.fst`; ZH-CN uses `vosk_cn_022`) over **`2.0 s` of pre-wake audio history** (`pre_roll_ms: 2000`, so *"Beni, jump!"* in one breath works seamlessly) plus live post-wake speech with combo-resume across actions:
+
+| Built-In Command (`/md/etc/voice_development.json`) | Recognized English Grammar Phrases (`md_audio_processing_config.json`) | Resulting Behavior |
+| :--- | :--- | :--- |
+| `jump` | `"jump"`, `"jump again"`, `"jump once"` | Jump in place |
+| `flip` / `flip_left` / `flip_right` / `flip_front` / `flip_back` | `"flip"`, `"flip again"`, `"flip once"`, `"left flip"`, `"right flip"`, `"front flip"`, `"back flip"` | Directional flip / acrobatics |
+| `come_here` | `"come here"`, `"come"`, `"come on"` | Approach speaker |
+| `follow_me` | `"follow me"` | `motion_id = 313` (`313/follow_me_start.mba` + `beni_follow_duet_313.wav` + Tail Follow) |
+| `trail_tracking` | `"trail tracking"` | `motion_id = 132` (Tail / Behind Follow) |
+| `parallel_tracking` | `"parallel tracking"` | `motion_id = 133` (Parallel Follow) |
+| `stop_tracking` | `"stop"`, `"stop recording"` | `motion_id = 134` (Stop Tracking / Recording) |
+
+- **Built-in negation guards:** Phrases like `"don't jump"`, `"don't flip"`, `"don't follow me"`, and `"don't stop"` are explicitly included in `voice_command_asr.grammar` so negative commands are cleanly discarded instead of false-triggering the positive action.
+
+### C. Music Rhythm, Gaze & `.mba` Motion Pools
 - **Music Rhythm Dance (`310` — `EGO_AUDIO_RHYTHM_DETECTED`):** When `md_audio` detects steady musical rhythm on `/status/audio/rhythm`, Beni plays beat-synced groove motions (`310/*.mba`).
 - **Gaze Search, Status Breath & Games:** Idle look-around (`301`), active subject gaze (`111`), `V26.12` recording/tracking/patrol status eye lights (`421`–`424`), and `V26.12` Red-Light/Green-Light ("wooden man") game animations (`505`–`506`).
-- **`.mba` Motion Format (`MBA1`):** Each choreography file under `/md/etc/motions/<id>/*.mba` is a 16-byte `MBA1` header + gzip archive containing body/gimbal keyframes, audio trigger reference, and a 14-pixel RLE-encoded RGBW LED animation track.
+- **`.mba` Motion Format (`MBA1`) & `motion_config.json`:** Each choreography file under `/md/etc/motions/<id>/*.mba` is a 16-byte `MBA1` header + gzip archive containing body/gimbal keyframes, audio trigger reference, and a 14-pixel RLE-encoded RGBW LED animation track. `md_function_v2` parses `mappings[].id` as an arbitrary `u32` (stock uses `0..506`, `901`, `902`), leaving **`9000–9999`** free for dedicated custom dances addressable directly over `/cmd/motion/play_cmd`.
 
 ---
 
