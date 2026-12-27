@@ -176,9 +176,10 @@ def cmd_scale_csv(src: Path, dst: Path, factor: float) -> None:
 
 
 def generate_dizzy_frames(
-    num_frames: int = 240,
+    num_frames: int = 270,
     frame_ms: int = 20,
     brightness: float = 1.0,
+    revs: float = 3.0,
 ) -> list[list[int]]:
     """Generate a seamless dizzy counter-rotating RGB 3-pixel diagonal spinner.
 
@@ -218,25 +219,27 @@ def generate_dizzy_frames(
             eye[ring[trail]] = add_rgbw(eye[ring[trail]], scale_color(col, 0.14 * w0))
         return eye
 
-    # 8 full revolutions over num_frames with a subtle 2-cycle dizzy speed wobble
-    revs = 8.0
+    # Default 3 full revolutions over 270 frames (5.4s = ~0.55 rev/s, ~1/3 zippy speed)
+    # with a gentle 1-cycle dizzy speed wobble
     frames: list[list[int]] = []
     for k in range(num_frames):
         u = k / float(num_frames)
-        wobble = 0.22 * math.sin(2.0 * math.pi * 2.0 * u)
+        wobble = 0.25 * math.sin(2.0 * math.pi * u)
         angle_steps = 6.0 * (revs * u + wobble / (2.0 * math.pi))
-        red_lvl = 0.78 + 0.22 * math.sin(2.0 * math.pi * 4.0 * u)
+        red_lvl = 0.78 + 0.22 * math.sin(2.0 * math.pi * 2.0 * u)
         left_eye = render_eye(angle_steps, red_lvl, +1)
         right_eye = render_eye(-angle_steps, red_lvl, -1)
         frames.append(left_eye + right_eye)
     return frames
 
 
-def cmd_write_dizzy_csv(dst: Path, num_frames: int = 240, frame_ms: int = 20, brightness: float = 1.0) -> None:
-    frames = generate_dizzy_frames(num_frames=num_frames, frame_ms=frame_ms, brightness=brightness)
+def cmd_write_dizzy_csv(
+    dst: Path, num_frames: int = 270, frame_ms: int = 20, brightness: float = 1.0, revs: float = 3.0
+) -> None:
+    frames = generate_dizzy_frames(num_frames=num_frames, frame_ms=frame_ms, brightness=brightness, revs=revs)
     lines = [f"{frame_ms}," + ",".join(f"{px:08X}" for px in fr) for fr in frames]
     dst.write_text("\n".join(lines) + "\n")
-    print(f"Wrote {len(lines)} frames ({len(lines) * frame_ms / 1000.0:.2f}s loop) -> {dst}")
+    print(f"Wrote {len(lines)} frames ({len(lines) * frame_ms / 1000.0:.2f}s loop, {revs:.1f} revs) -> {dst}")
 
 
 def main() -> int:
@@ -290,7 +293,8 @@ def main() -> int:
 
     p_dz = sub.add_parser("dizzy-csv", help="Generate dizzy counter-rotating RGB boot animation CSV")
     p_dz.add_argument("dst", type=Path)
-    p_dz.add_argument("--frames", type=int, default=240, help="Frame count at 20ms/frame (default 240 = 4.8s loop)")
+    p_dz.add_argument("--frames", type=int, default=270, help="Frame count at 20ms/frame (default 270 = 5.4s loop)")
+    p_dz.add_argument("--revs", type=float, default=3.0, help="Full revolutions per loop (default 3.0)")
 
     p_eff = sub.add_parser("effect", help="Control md_sys native CSV effect engine (/cmd/led/effect_ctrl)")
     p_eff.add_argument("action", choices=("play", "stop", "pause", "resume"))
@@ -306,7 +310,7 @@ def main() -> int:
         cmd_scale_csv(args.src, args.dst, args.factor)
         return 0
     if args.cmd == "dizzy-csv":
-        cmd_write_dizzy_csv(args.dst, num_frames=args.frames, frame_ms=20, brightness=br)
+        cmd_write_dizzy_csv(args.dst, num_frames=args.frames, frame_ms=20, brightness=br, revs=args.revs)
         return 0
 
     if args.cmd == "effect":
