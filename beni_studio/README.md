@@ -44,3 +44,11 @@ Launch on-demand on Beni:
 ssh beni '/blackbox/opt/bin/beni-studio --addr :8090 --tls-addr :8443'
 ```
 Then open **`https://<beni-ip>:8443`** for zero-transcode hardware WebCodecs (self-signed local cert) or **`http://<beni-ip>:8090`** for low-latency MJPEG in any browser on your local network (e.g., `192.168.7.1` on Beni's AP or your robot's LAN IP).
+
+## Attribution & Third-Party Notices
+
+- **Star Wars Astromech Synth (`droid_voice.go`) & Auto Room-Light Eye Dimming (`eye_lighting.go`)** are ported to pure Go from [`saphid/beni-lab`](https://github.com/saphid/beni-lab) (`beni-droid/src/beni_droid/{droid_voice,eye_lighting}.py`), licensed under the MIT License:
+  > **MIT License — Copyright (c) 2026 saphid and beni-lab contributors**
+  >
+  > Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions: The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
+- **Web RC `RcJoystick` upper bits & stunt hold/cooldown semantics** follow the official [`Mondo-Robotics/Beni-SDK`](https://github.com/Mondo-Robotics/Beni-SDK) protocol specification.
