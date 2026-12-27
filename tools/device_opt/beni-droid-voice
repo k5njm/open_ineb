@@ -297,7 +297,13 @@ def play_on_beni(wav_bytes: bytes) -> None:
         os.write(fd, wav_bytes)
         os.close(fd)
         env = dict(os.environ)
-        env["LD_LIBRARY_PATH"] = "/md/lib:/usr/hobot/lib"
+        lib_dirs = ["/md/lib", "/usr/hobot/lib"]
+        deps_root = Path("/md/deps")
+        if deps_root.is_dir():
+            lib_dirs.extend(str(p) for p in sorted(deps_root.glob("*/lib")) if p.is_dir())
+        if env.get("LD_LIBRARY_PATH"):
+            lib_dirs.append(env["LD_LIBRARY_PATH"])
+        env["LD_LIBRARY_PATH"] = ":".join(lib_dirs)
         subprocess.run([str(player), "play", "-p", str(tmp_path)], env=env, check=True)
     finally:
         tmp_path.unlink(missing_ok=True)

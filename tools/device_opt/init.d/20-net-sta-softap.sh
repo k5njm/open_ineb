@@ -83,7 +83,7 @@ connect_home_wifi() {
 i=0
 while [ $i -lt 30 ]; do
     if [ -f /tmp/hostapd.conf ] && pidof md_sys >/dev/null 2>&1; then
-        sleep 5
+        sleep 2
         break
     fi
     i=$((i + 1))
@@ -102,8 +102,8 @@ fi
 connect_home_wifi
 RC=$?
 if [ "$RC" -eq 0 ]; then
-    # Guard against a late md_sys Wi-Fi reset within the next 12s
-    sleep 12
+    # Guard against a late md_sys Wi-Fi reset within the next 8s
+    sleep 8
     if ! ip -4 addr show wlan0 2>/dev/null | grep -q "inet "; then
         log "Detected late wlan0 bounce by md_sys — re-joining home Wi-Fi once..."
         connect_home_wifi || restore_standalone_softap
