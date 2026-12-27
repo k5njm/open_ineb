@@ -394,7 +394,9 @@ type LedController struct {
 	autoTarget  float64
 	seq         uint32
 	proc        *exec.Cmd
+	procDone    chan struct{}
 	stdin       io.WriteCloser
+	cmdFactory  func() *exec.Cmd
 	stopCh      chan struct{}
 	lastNativeH time.Time
 }
@@ -479,8 +481,13 @@ func (lc *LedController) ensureProcLocked() error {
 	if lc.proc != nil && lc.stdin != nil {
 		return nil
 	}
-	cmd := exec.Command("/md/bin/md_busmon", "topic", "publish", "-t", "/cmd/led/ctrl_oneway", "--stdin-hex", "--on-full", "drop")
-	cmd.Env = append(cmd.Environ(), "LD_LIBRARY_PATH=/md/lib:/usr/hobot/lib")
+	var cmd *exec.Cmd
+	if lc.cmdFactory != nil {
+		cmd = lc.cmdFactory()
+	} else {
+		cmd = exec.Command("/md/bin/md_busmon", "topic", "publish", "-t", "/cmd/led/ctrl_oneway", "--stdin-hex", "--on-full", "drop")
+		cmd.Env = append(cmd.Environ(), "LD_LIBRARY_PATH=/md/lib:/usr/hobot/lib")
+	}
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return err
@@ -489,17 +496,21 @@ func (lc *LedController) ensureProcLocked() error {
 		_ = stdin.Close()
 		return err
 	}
+	done := make(chan struct{})
 	lc.proc = cmd
+	lc.procDone = done
 	lc.stdin = stdin
-	go func(c *exec.Cmd) {
+	go func(c *exec.Cmd, d chan struct{}) {
 		_ = c.Wait()
+		close(d)
 		lc.mu.Lock()
 		if lc.proc == c {
 			lc.proc = nil
+			lc.procDone = nil
 			lc.stdin = nil
 		}
 		lc.mu.Unlock()
-	}(cmd)
+	}(cmd, done)
 	return nil
 }
 
@@ -508,9 +519,27 @@ func (lc *LedController) stopProcLocked() {
 		_ = lc.stdin.Close()
 		lc.stdin = nil
 	}
-	if lc.proc != nil {
-		_ = lc.proc.Process.Kill()
-		lc.proc = nil
+	proc := lc.proc
+	done := lc.procDone
+	lc.proc = nil
+	lc.procDone = nil
+	if proc == nil {
+		return
+	}
+	if done != nil {
+		timer := time.NewTimer(200 * time.Millisecond)
+		select {
+		case <-done:
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+	}
+	if proc.Process != nil {
+		_ = proc.Process.Kill()
+	}
+	if done != nil {
+		<-done
 	}
 }
 
@@ -574,11 +603,23 @@ func (lc *LedController) loop() {
 			case "playing":
 				if len(lc.playFrames) == 0 {
 					lc.mode = "idle"
+					lc.activeName = ""
 					lc.stopProcLocked()
 					break
 				}
 				advanced := false
 				if now.After(lc.playNextAt) || lc.playNextAt.IsZero() {
+					if lc.playIdx >= len(lc.playFrames) {
+						if lc.playLoop {
+							lc.playIdx = 0
+						} else {
+							lc.mode = "idle"
+							lc.activeName = ""
+							lc.playFrames = nil
+							lc.stopProcLocked()
+							break
+						}
+					}
 					fr := lc.playFrames[lc.playIdx]
 					lc.curLEDs = fr.LEDs
 					dur := fr.DurationMS
@@ -587,16 +628,6 @@ func (lc *LedController) loop() {
 					}
 					lc.playNextAt = now.Add(time.Duration(dur) * time.Millisecond)
 					lc.playIdx++
-					if lc.playIdx >= len(lc.playFrames) {
-						if lc.playLoop {
-							lc.playIdx = 0
-						} else {
-							lc.sendFrameLocked(lc.curLEDs)
-							lc.mode = "idle"
-							lc.stopProcLocked()
-							break
-						}
-					}
 					advanced = true
 				}
 				if advanced || now.Sub(lastPush) >= 50*time.Millisecond {
@@ -903,9 +934,16 @@ func (lc *LedController) HandleRestore(w http.ResponseWriter, r *http.Request, n
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	// If restoring led_daily.csv, hot-reload md_sys native idle eyes immediately via 1-frame kick
+	// If restoring led_daily.csv, release any active ctrl_oneway override and hot-reload md_sys
 	reloaded := false
 	if name == "led_daily.csv" {
+		lc.mu.Lock()
+		lc.autoDim = false
+		lc.mode = "idle"
+		lc.activeName = ""
+		lc.playFrames = nil
+		lc.stopProcLocked()
+		lc.mu.Unlock()
 		if lc.HotReloadDaily() == nil {
 			reloaded = true
 		}

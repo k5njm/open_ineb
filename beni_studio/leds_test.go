@@ -2,10 +2,15 @@ package main
 
 import (
 	"encoding/binary"
+	"encoding/hex"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestBuildLedCtrlPacket(t *testing.T) {
@@ -133,4 +138,97 @@ func TestLedCSVRoundtripAndStockProtection(t *testing.T) {
 	if strings.TrimSpace(csvOut) != strings.TrimSpace(origLine) {
 		t.Fatalf("format roundtrip mismatch:\ngot:  %q\nwant: %q", csvOut, origLine)
 	}
+}
+
+func TestLedOneShotHoldsFinalFrameAndRestoreClearsOverride(t *testing.T) {
+	dir := t.TempDir()
+	store := NewLedStore(dir)
+	origLine := "20,00000002,00000002,00000002,180600D1,00000002,00000002,00000002,00000002,00000002,00000002,180600D1,00000002,00000002,00000002\n"
+	if err := os.WriteFile(filepath.Join(dir, "led_daily.csv"), []byte(origLine), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "led_daily_stock.csv"), []byte(origLine), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	outFile := filepath.Join(dir, "led_out.txt")
+	lc := NewLedController(store)
+	defer lc.Stop()
+	lc.mu.Lock()
+	lc.cmdFactory = func() *exec.Cmd {
+		return exec.Command("sh", "-c", "cat >> \"$1\"", "sh", outFile)
+	}
+	lc.mu.Unlock()
+
+	var f1, f2 [14]uint32
+	f1[0] = 0x11223344
+	f2[0] = 0xAABBCCDD
+	start := time.Now()
+	lc.mu.Lock()
+	lc.playFrames = []LedFrame{
+		{DurationMS: 40, LEDs: f1},
+		{DurationMS: 140, LEDs: f2},
+	}
+	lc.playLoop = false
+	lc.playIdx = 0
+	lc.playNextAt = time.Time{}
+	lc.mode = "playing"
+	lc.mu.Unlock()
+
+	// Wait for one-shot playback to finish naturally
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		lc.mu.Lock()
+		m := lc.mode
+		lc.mu.Unlock()
+		if m == "idle" {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	elapsed := time.Since(start)
+	if elapsed < 150*time.Millisecond {
+		t.Fatalf("one-shot ended too early (%v); final frame DurationMS=140ms was cut short", elapsed)
+	}
+
+	raw, err := os.ReadFile(outFile)
+	if err != nil {
+		t.Fatalf("failed reading drained LED frames: %v", err)
+	}
+	var sawF1, sawF2 bool
+	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+		pkt, err := hex.DecodeString(line)
+		if err != nil || len(pkt) != 112 {
+			continue
+		}
+		led0 := binary.LittleEndian.Uint32(pkt[56:60])
+		if led0 == 0x11223344 {
+			sawF1 = true
+		}
+		if led0 == 0xAABBCCDD {
+			sawF2 = true
+		}
+	}
+	if !sawF1 || !sawF2 {
+		t.Fatalf("expected both frame 1 and final frame 2 to be delivered (sawF1=%v sawF2=%v)", sawF1, sawF2)
+	}
+
+	// Put controller into active hold mode, then call HandleRestore("led_daily.csv") -> must clear override to idle
+	lc.mu.Lock()
+	lc.mode = "hold"
+	lc.activeName = "live-paint"
+	lc.autoDim = true
+	lc.mu.Unlock()
+
+	rec := httptest.NewRecorder()
+	lc.HandleRestore(rec, httptest.NewRequest(http.MethodPost, "/api/leds/restore/led_daily.csv", nil), "led_daily.csv")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("HandleRestore failed: %d %s", rec.Code, rec.Body.String())
+	}
+	lc.mu.Lock()
+	if lc.mode != "idle" || lc.autoDim {
+		lc.mu.Unlock()
+		t.Fatalf("expected HandleRestore to clear active override to idle (mode=%q autoDim=%v)", lc.mode, lc.autoDim)
+	}
+	lc.mu.Unlock()
 }
