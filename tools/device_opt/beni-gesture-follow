@@ -34,6 +34,7 @@ from pathlib import Path
 SCHEDULER_SHM = "/dev/shm/md_bus_v2__status_scheduler_status"
 KEYPOINTS_SHM = "/dev/shm/md_bus_v2__data_target_person__keypoints"
 PARAM_DB_PATH = "/private/param_center/param.db"
+DEFAULT_HEART_WAV = "/blackbox/opt/share/voice/companion_intro.wav"
 
 MOTION_FOLLOW_TAIL = 132      # motion_config.json follow_back (trail_tracking: true)
 MOTION_FOLLOW_PARALLEL = 133  # motion_config.json follow_side (parallel_tracking: true)
@@ -425,6 +426,134 @@ def detect_hands_up(
     )
 
 
+def detect_hand_heart(
+    pose: PersonPose,
+    *,
+    min_conf: float = 0.35,
+) -> XArmsResult:
+    """Detect a two-handed Heart gesture from COCO-17 upper-body keypoints.
+
+    Supports both:
+      - Chest Hand-Heart: both wrists brought closely together near chest centerline
+        with elbows flared wide outward (classic <> diamond/heart silhouette).
+      - Overhead Big Heart: both wrists touching/close directly above the head with
+        elbows arched wide outward.
+
+    Strictly disjoint from:
+      - X-arms (forearms must NOT cross past each other: cross_ratio < 0.12)
+      - Both-Hands-Up stop (wrists stay close together, not raised wide apart)
+      - Idle resting arms (wrists raised above elbow/hip level & centered)
+    """
+    if len(pose.keypoints) < 11:
+        return XArmsResult(False, "too_few_keypoints")
+
+    ls = pose.keypoints[KP_L_SHOULDER]
+    rs = pose.keypoints[KP_R_SHOULDER]
+    le = pose.keypoints[KP_L_ELBOW]
+    re = pose.keypoints[KP_R_ELBOW]
+    lw = pose.keypoints[KP_L_WRIST]
+    rw = pose.keypoints[KP_R_WRIST]
+
+    worst_conf = min(ls[2], rs[2], le[2], re[2], lw[2], rw[2])
+    if worst_conf < min_conf:
+        return XArmsResult(False, "low_conf", min_conf=worst_conf)
+
+    for pt in (ls, rs, le, re, lw, rw):
+        if not (math.isfinite(pt[0]) and math.isfinite(pt[1])):
+            return XArmsResult(False, "nonfinite", min_conf=worst_conf)
+
+    shoulder_dx = ls[0] - rs[0]
+    shoulder_w = abs(shoulder_dx)
+    if shoulder_w < 0.03:
+        return XArmsResult(False, "side_profile_or_too_far", min_conf=worst_conf)
+
+    # 1. Elbows on natural sides and flared outward into a wide arch.
+    elbow_dx = le[0] - re[0]
+    if elbow_dx * shoulder_dx <= 0.0:
+        return XArmsResult(False, "elbows_swapped", min_conf=worst_conf)
+
+    elbow_span = abs(elbow_dx)
+    if elbow_span < 1.08 * shoulder_w:
+        return XArmsResult(False, "elbows_not_flared", min_conf=worst_conf)
+
+    # 2. Forearms must NOT be deeply crossed (keeps 100% disjoint from X-arms).
+    wrist_dx = lw[0] - rw[0]
+    cross_ratio = -(wrist_dx / shoulder_dx)
+    if cross_ratio >= 0.12:
+        return XArmsResult(False, "wrists_crossed", wrist_cross_ratio=cross_ratio, min_conf=worst_conf)
+
+    # 3. Wrists brought closely together near horizontal shoulder centerline, with elbows
+    #    noticeably wider than wrists.
+    wrist_dist = math.hypot(lw[0] - rw[0], lw[1] - rw[1])
+    wrist_mid_x = 0.5 * (lw[0] + rw[0])
+    wrist_mid_y = 0.5 * (lw[1] + rw[1])
+    sh_mid_x = 0.5 * (ls[0] + rs[0])
+    sh_mid_y = 0.5 * (ls[1] + rs[1])
+    el_mid_y = 0.5 * (le[1] + re[1])
+
+    if abs(wrist_mid_x - sh_mid_x) > 0.45 * shoulder_w:
+        return XArmsResult(False, "wrists_off_center", cross_x=wrist_mid_x, cross_y=wrist_mid_y, min_conf=worst_conf)
+
+    # Reject overhead hands-up where wrists are wide apart
+    if elbow_span < 1.8 * max(abs(wrist_dx), 0.15 * shoulder_w):
+        return XArmsResult(False, "arms_not_diamond", cross_x=wrist_mid_x, cross_y=wrist_mid_y, min_conf=worst_conf)
+
+    # Compute torso height if hips visible
+    torso_h = 1.6 * shoulder_w
+    if len(pose.keypoints) > KP_R_HIP:
+        lh = pose.keypoints[KP_L_HIP]
+        rh = pose.keypoints[KP_R_HIP]
+        if lh[2] >= min_conf and rh[2] >= min_conf:
+            hip_y = 0.5 * (lh[1] + rh[1])
+            if hip_y > sh_mid_y + 0.3 * shoulder_w:
+                torso_h = hip_y - sh_mid_y
+
+    # Zone B: Overhead big heart (wrists close above head, elbows wide)
+    nose = pose.keypoints[KP_NOSE]
+    above_head = wrist_mid_y <= sh_mid_y - 0.45 * shoulder_w
+    if nose[2] >= min_conf:
+        above_head = above_head and (wrist_mid_y <= nose[1] + 0.10 * shoulder_w)
+
+    if above_head and wrist_dist <= 0.52 * shoulder_w and abs(wrist_dx) < 0.35 * shoulder_w and elbow_span >= 1.15 * shoulder_w:
+        return XArmsResult(
+            True,
+            "hand_heart_overhead",
+            cross_x=wrist_mid_x,
+            cross_y=wrist_mid_y,
+            wrist_cross_ratio=wrist_dist / shoulder_w,
+            min_conf=worst_conf,
+        )
+
+    # Zone A: Chest hand-heart (wrists close together at upper chest/chin, forearms angled in/up)
+    if wrist_dist > 0.48 * shoulder_w:
+        return XArmsResult(
+            False,
+            f"wrists_too_far({wrist_dist / shoulder_w:.2f})",
+            cross_x=wrist_mid_x,
+            cross_y=wrist_mid_y,
+            wrist_cross_ratio=wrist_dist / shoulder_w,
+            min_conf=worst_conf,
+        )
+
+    chest_top = sh_mid_y - 0.45 * shoulder_w
+    chest_bot = sh_mid_y + 0.85 * torso_h
+    if not (chest_top <= wrist_mid_y <= chest_bot):
+        return XArmsResult(False, "wrists_outside_heart_zone", cross_x=wrist_mid_x, cross_y=wrist_mid_y, min_conf=worst_conf)
+
+    # Forearms must be raised/level inward (not dangling down below elbows)
+    if wrist_mid_y > el_mid_y + 0.20 * shoulder_w:
+        return XArmsResult(False, "forearms_hanging_down", cross_x=wrist_mid_x, cross_y=wrist_mid_y, min_conf=worst_conf)
+
+    return XArmsResult(
+        True,
+        "hand_heart_chest",
+        cross_x=wrist_mid_x,
+        cross_y=wrist_mid_y,
+        wrist_cross_ratio=wrist_dist / shoulder_w,
+        min_conf=worst_conf,
+    )
+
+
 def build_motion_play_cmd_packet(
     seq: int,
     motion_id: int,
@@ -605,14 +734,95 @@ def play_confirm_sfx(style: str, volume: float) -> None:
         pass
 
 
-def play_confirm_eye_flash(color_hex: str = "00FF6000") -> None:
-    """Flash a crisp confirmation double pulse on Beni's eyes (emerald=start, amber=stop)."""
+def build_audio_play_file_packet(
+    wav_path: str,
+    seq: int,
+    *,
+    source_id: int = 0x20,
+    mono_ns: int | None = None,
+    real_ns: int | None = None,
+) -> bytes:
+    """Build a stock-exact 176-byte /cmd/audio/play_file_req SHM frame for <5 ms WAV playback."""
+    if mono_ns is None:
+        mono_ns = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
+    if real_ns is None:
+        real_ns = time.time_ns()
+    pb = wav_path.encode("utf-8")[:128].ljust(129, b"\x00")
+    pkt = (
+        struct.pack(
+            "<4BIIIQQQIHB",
+            1, 2, 0, 0,
+            source_id & 0xFFFFFFFF,
+            seq & 0xFFFFFFFF,
+            176,
+            mono_ns,
+            real_ns,
+            real_ns,
+            seq & 0xFFFFFFFF,
+            0xFFFF,
+            1,
+        )
+        + pb
+    )
+    assert len(pkt) == 176
+    return pkt
+
+
+def play_voice_clip(wav_path: str, seq: int, *, fallback_style: str = "happy", volume: float = 0.75) -> bool:
+    """Play a local 48 kHz WAV via md_audio SHM (/cmd/audio/play_file_req), or fallback chirp."""
+    p = Path(wav_path)
+    if p.is_file():
+        pkt = build_audio_play_file_packet(str(p), seq=seq)
+        try:
+            proc = subprocess.run(
+                [
+                    "/md/bin/md_busmon",
+                    "topic",
+                    "publish",
+                    "-t",
+                    "/cmd/audio/play_file_req",
+                    "--stdin-hex",
+                    "--on-full",
+                    "drop",
+                ],
+                input=(pkt.hex() + "\n").encode(),
+                env=build_md_env(),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=3,
+                check=False,
+            )
+            if proc.returncode == 0:
+                return True
+        except Exception:
+            pass
+    play_confirm_sfx(fallback_style, volume)
+    return False
+
+
+def play_confirm_eye_flash(
+    color_hex: str = "00FF6000",
+    *,
+    duration_s: float = 0.9,
+    period_s: float = 0.45,
+    brightness: float = 0.9,
+) -> None:
+    """Flash a crisp confirmation pulse on Beni's eyes (emerald=start, amber=stop, rose=heart)."""
     led_bin = Path("/blackbox/opt/bin/beni-led")
     if not led_bin.exists():
         return
     try:
         subprocess.Popen(
-            [str(led_bin), "--brightness", "0.9", "pulse", color_hex, "0.9", "--period", "0.45"],
+            [
+                str(led_bin),
+                "--brightness",
+                f"{brightness:.2f}",
+                "pulse",
+                color_hex,
+                f"{duration_s:.2f}",
+                "--period",
+                f"{period_s:.2f}",
+            ],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
@@ -631,6 +841,10 @@ def main() -> int:
     ap.add_argument("--hold-s", type=float, default=0.65, help="Window seconds X-arms must be held (default 0.65)")
     ap.add_argument("--stop-hold-s", type=float, default=0.75, help="Window seconds Both-Hands-Up must be held to stop (default 0.75)")
     ap.add_argument("--no-stop-gesture", action="store_true", help="Disable hands-free Both-Hands-Up stop gesture (134)")
+    ap.add_argument("--heart-hold-s", type=float, default=0.65, help="Window seconds Hand-Heart must be held (default 0.65)")
+    ap.add_argument("--heart-cooldown-s", type=float, default=6.0, help="Cooldown seconds after Hand-Heart (default 6.0)")
+    ap.add_argument("--heart-wav", default=DEFAULT_HEART_WAV, help=f"Voice WAV to play on Hand-Heart (default {DEFAULT_HEART_WAV})")
+    ap.add_argument("--no-heart-gesture", action="store_true", help="Disable Hand-Heart voice greeting gesture")
     ap.add_argument("--cooldown-s", type=float, default=8.0, help="Cooldown seconds after a trigger (default 8.0)")
     ap.add_argument("--min-conf", type=float, default=0.35, help="Minimum keypoint confidence 0..1 (default 0.35)")
     ap.add_argument("--nav-level", type=int, choices=(0, 1, 2), default=2, help="Indoor nav_level (2=OA+Stairs, 1=OA, 0=Off)")
@@ -662,8 +876,10 @@ def main() -> int:
     # Sliding windows of (monotonic_ts, matched_bool) so 1-2 occluded frames don't reset holds
     start_window: deque[tuple[float, bool]] = deque()
     stop_window: deque[tuple[float, bool]] = deque()
+    heart_window: deque[tuple[float, bool]] = deque()
     min_start_samples = max(5, int(round(args.hold_s * args.poll_hz * 0.75)))
     min_stop_samples = max(5, int(round(args.stop_hold_s * args.poll_hz * 0.75)))
+    min_heart_samples = max(5, int(round(args.heart_hold_s * args.poll_hz * 0.75)))
 
     # Tracks whether the CURRENT active follow session was initiated by THIS daemon.
     # Outdoor/app/RC follow sessions leave this False so stop-gesture never interferes outdoors!
@@ -674,13 +890,15 @@ def main() -> int:
     last_kp_seq = 0
     last_kp_time = 0.0
     last_trigger = 0.0
+    last_heart_trigger = 0.0
     pub_seq = 1
+    audio_seq = 1
     last_monitor_log = 0.0
 
     print(
         f"[beni-gesture-follow] started (mode={args.mode}/{motion_id}, hold={args.hold_s:.2f}s, "
-        f"stop_gesture={not args.no_stop_gesture}, nav_level={args.nav_level}, "
-        f"max_speed<={args.max_speed:.2f}m/s, monitor={args.monitor})",
+        f"stop_gesture={not args.no_stop_gesture}, heart_gesture={not args.no_heart_gesture}, "
+        f"nav_level={args.nav_level}, max_speed<={args.max_speed:.2f}m/s, monitor={args.monitor})",
         flush=True,
     )
 
@@ -711,6 +929,7 @@ def main() -> int:
         if not allow_start and not allow_stop:
             start_window.clear()
             stop_window.clear()
+            heart_window.clear()
             if args.monitor and now - last_monitor_log >= 1.0:
                 st = (
                     f"mode={sched.current_mode} sub={sched.sub_mode} lock={sched.locked} "
@@ -727,6 +946,7 @@ def main() -> int:
         if kp_raw is None:
             start_window.clear()
             stop_window.clear()
+            heart_window.clear()
             time.sleep(dt)
             continue
 
@@ -737,6 +957,7 @@ def main() -> int:
         elif now - last_kp_time > 0.5:
             start_window.clear()
             stop_window.clear()
+            heart_window.clear()
             time.sleep(dt)
             continue
 
@@ -744,6 +965,7 @@ def main() -> int:
         if pose is None or pose.target_type != 0:
             start_window.clear()
             stop_window.clear()
+            heart_window.clear()
             time.sleep(dt)
             continue
 
@@ -759,14 +981,51 @@ def main() -> int:
             win_span = (start_window[-1][0] - start_window[0][0]) if len(start_window) >= 2 else 0.0
             win_ratio = hit_count / float(len(start_window)) if start_window else 0.0
 
+            h_res = detect_hand_heart(pose, min_conf=args.min_conf) if not args.no_heart_gesture else XArmsResult(False, "disabled")
+            if not args.no_heart_gesture:
+                heart_window.append((now, h_res.matched))
+                h_cutoff = now - args.heart_hold_s
+                while heart_window and heart_window[0][0] < h_cutoff:
+                    heart_window.popleft()
+            h_hits = sum(1 for _, m in heart_window if m)
+            h_span = (heart_window[-1][0] - heart_window[0][0]) if len(heart_window) >= 2 else 0.0
+            h_ratio = h_hits / float(len(heart_window)) if heart_window else 0.0
+
             if args.monitor and now - last_monitor_log >= 0.35:
                 print(
-                    f"[monitor] EGO_OK tid={pose.tracking_id} match={res.matched} reason={res.reason} "
-                    f"cross={res.wrist_cross_ratio:+.2f} conf={res.min_conf:.2f} "
-                    f"hits={hit_count}/{len(start_window)} ({win_ratio:.0%}) span={win_span:.2f}s",
+                    f"[monitor] EGO_OK tid={pose.tracking_id} xarms={res.matched}({res.reason}) "
+                    f"heart={h_res.matched}({h_res.reason}) conf={res.min_conf:.2f} "
+                    f"x_hits={hit_count}/{len(start_window)} h_hits={h_hits}/{len(heart_window)}",
                     flush=True,
                 )
                 last_monitor_log = now
+
+            if (
+                not args.no_heart_gesture
+                and h_res.matched
+                and len(heart_window) >= min_heart_samples
+                and h_span >= args.heart_hold_s * 0.75
+                and h_ratio >= 0.65
+                and (now - last_heart_trigger) >= args.heart_cooldown_s
+            ):
+                last_heart_trigger = now
+                heart_window.clear()
+                if args.monitor:
+                    print(
+                        f"[monitor] WOULD TRIGGER hand-heart greeting ({h_res.reason}, wav={args.heart_wav})",
+                        flush=True,
+                    )
+                else:
+                    print(
+                        f"[beni-gesture-follow] HAND-HEART CONFIRMED ({h_res.reason}, tid={pose.tracking_id}, "
+                        f"hits={h_hits}) -> playing voice greeting",
+                        flush=True,
+                    )
+                    if not args.no_leds:
+                        play_confirm_eye_flash("FF286000", duration_s=3.2, period_s=0.80, brightness=0.85)
+                    if not args.no_audio:
+                        play_voice_clip(args.heart_wav, seq=audio_seq, fallback_style="happy", volume=args.volume)
+                        audio_seq += 1
 
             if (
                 res.matched
@@ -808,6 +1067,7 @@ def main() -> int:
 
         elif allow_stop:
             start_window.clear()
+            heart_window.clear()
             res = detect_hands_up(pose, min_conf=args.min_conf)
             stop_window.append((now, res.matched))
             cutoff = now - args.stop_hold_s

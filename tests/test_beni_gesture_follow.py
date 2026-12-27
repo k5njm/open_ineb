@@ -236,3 +236,80 @@ def test_camera_follow_active_state():
     assert st is not None
     assert not st.is_ego_idle_ready
     assert st.is_camera_follow_active
+
+
+def test_hand_heart_chest_pose():
+    # Classic two-handed chest heart: elbows flared wide, wrists meeting at center chest
+    pose = _make_pose(
+        ls=(0.60, 0.35, 0.95),
+        rs=(0.40, 0.35, 0.95),
+        le=(0.67, 0.44, 0.92),
+        re=(0.33, 0.44, 0.92),
+        lw=(0.53, 0.40, 0.92),
+        rw=(0.47, 0.40, 0.92),
+        lh=(0.56, 0.65, 0.90),
+        rh=(0.44, 0.65, 0.90),
+    )
+    res = mod.detect_hand_heart(pose)
+    assert res.matched, res
+    assert res.reason == "hand_heart_chest"
+    assert not mod.detect_x_arms(pose).matched
+    assert not mod.detect_hands_up(pose).matched
+
+
+def test_hand_heart_overhead_pose():
+    # Big overhead heart: elbows arched wide, wrists touching directly above head
+    pose = _make_pose(
+        ls=(0.60, 0.42, 0.95),
+        rs=(0.40, 0.42, 0.95),
+        le=(0.68, 0.30, 0.92),
+        re=(0.32, 0.30, 0.92),
+        lw=(0.52, 0.16, 0.92),
+        rw=(0.48, 0.16, 0.92),
+        lh=(0.56, 0.72, 0.90),
+        rh=(0.44, 0.72, 0.90),
+    )
+    res = mod.detect_hand_heart(pose)
+    assert res.matched, res
+    assert res.reason == "hand_heart_overhead"
+    assert not mod.detect_x_arms(pose).matched
+    assert not mod.detect_hands_up(pose).matched
+
+
+def test_hand_heart_rejects_x_arms_idle_and_hands_up():
+    # Crossed arms must NEVER trigger hand heart
+    assert not mod.detect_hand_heart(_make_pose()).matched
+
+    # Idle resting arms at sides must NEVER trigger hand heart
+    idle = _make_pose(
+        le=(0.64, 0.50, 0.90),
+        re=(0.36, 0.50, 0.90),
+        lw=(0.63, 0.64, 0.90),
+        rw=(0.37, 0.64, 0.90),
+    )
+    assert not mod.detect_hand_heart(idle).matched
+
+    # Both hands raised straight/wide overhead (stop gesture) must NEVER trigger hand heart
+    hands_up = _make_pose(
+        ls=(0.60, 0.42, 0.95),
+        rs=(0.40, 0.42, 0.95),
+        le=(0.66, 0.34, 0.90),
+        re=(0.34, 0.34, 0.90),
+        lw=(0.68, 0.16, 0.90),
+        rw=(0.32, 0.16, 0.90),
+    )
+    assert not mod.detect_hand_heart(hands_up).matched
+
+
+def test_audio_play_file_packet_layout():
+    pkt = mod.build_audio_play_file_packet(
+        "/blackbox/opt/share/voice/companion_intro.wav",
+        seq=5,
+        mono_ns=111,
+        real_ns=222,
+    )
+    assert len(pkt) == 176
+    assert pkt[0:4] == b"\x01\x02\x00\x00"
+    assert struct.unpack_from("<III", pkt, 4) == (0x20, 5, 176)
+    assert struct.unpack_from("<QQQIHB", pkt, 16) == (111, 222, 222, 5, 0xFFFF, 1)
+    assert pkt[47:].startswith(b"/blackbox/opt/share/voice/companion_intro.wav\x00")
