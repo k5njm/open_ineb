@@ -147,3 +147,29 @@ def test_motion_play_cmd_packet_layout():
     assert struct.unpack_from("<I", pkt, 44)[0] == 132
     assert pkt[48] == 1
     assert struct.unpack_from("<I", pkt, 52)[0] == 7
+
+
+def test_read_latest_shm_payload_v26_11_and_v26_12():
+    import tempfile
+
+    for fmt_ver, hdr_size in ((5, 0x180), (6, 0x2C0)):
+        cap, slot_size = 8, 64
+        buf = bytearray(hdr_size + cap * slot_size)
+        seq = 11
+        struct.pack_into("<Q", buf, 0x00, seq)
+        struct.pack_into("<I", buf, 0x10, cap)
+        struct.pack_into("<I", buf, 0x14, slot_size)
+        struct.pack_into("<I", buf, 0x1C, fmt_ver)
+        if fmt_ver >= 6:
+            struct.pack_into("<I", buf, 0x38, hdr_size)
+        idx = (seq - 1) % cap
+        slot_off = hdr_size + idx * slot_size
+        payload = b"\x01\x02\x01\x00hello_shm"
+        struct.pack_into("<I", buf, slot_off, len(payload))
+        buf[slot_off + 4 : slot_off + 4 + len(payload)] = payload
+
+        with tempfile.NamedTemporaryFile() as tf:
+            tf.write(buf)
+            tf.flush()
+            res = mod.read_latest_shm_payload(tf.name)
+            assert res == (seq, payload), (fmt_ver, res)

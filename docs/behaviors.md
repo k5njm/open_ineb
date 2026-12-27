@@ -71,7 +71,7 @@ Beni has **no capacitive touch sensors** on his body or head. Instead, `md_contr
 *Note:* Unused raw classes already trained into the 29-class BPU model (such as `110` Fist, `115` Thumbs Down, and `112`–`130`) are simply filtered out by `gesture_output_map` and can be exposed via JSON edit without retraining.
 
 ### B. Full-Body 17-Keypoint COCO Pose (~30 fps)
-`md_pose_estimate` also runs `lz_pose_estimator.person.bin` on the BPU and streams 17-point COCO person skeletons (`nose`, `eyes`, `ears`, `shoulders [5,6]`, `elbows [7,8]`, `wrists [9,10]`, `hips [11,12]`, `knees`, `ankles`) to **`/data/target/person_keypoints`** (`/dev/shm/md_bus_v2__data_target_person_keypoints`). Unlike the 128×128 single-hand crop, full-body pose works cleanly at **2–5+ meters** and enables two-handed / full-body custom gestures like **X-Arms** (see §6.4).
+`md_pose_estimate` also runs `lz_pose_estimator.person.bin` on the BPU and streams 17-point COCO person skeletons (`nose`, `eyes`, `ears`, `shoulders [5,6]`, `elbows [7,8]`, `wrists [9,10]`, `hips [11,12]`, `knees`, `ankles`) to **`/data/target/person_keypoints`** (`/dev/shm/md_bus_v2__data_target_person__keypoints`). Unlike the 128×128 single-hand crop, full-body pose works cleanly at **2–5+ meters** and enables two-handed / full-body custom gestures like **X-Arms** (see §6.4).
 
 ---
 
@@ -86,17 +86,17 @@ Beni has **no capacitive touch sensors** on his body or head. Instead, `md_contr
 
 ## 5. Follow / Tracking Mode: Triggers, Speed, Obstacle Avoidance & Stair Climbing
 
-### Native `follow_triggers` in `motion_config.json`
-`md_function_v2`'s `MotionPlayback` service includes built-in **`follow_triggers`** checked before `.mba` playback:
+### Native Follow Triggers in `motion_config.json` (`V26.11` & `V26.12`)
+`md_function_v2`'s `MotionPlayback` service includes built-in follow triggers on `/cmd/motion/play_cmd`:
 
-```json
-"follow_triggers": {
-  "backward": 132,
-  "parallel": 133
-}
-```
+- **`V26.11`:** Top-level `"follow_triggers": {"backward": 132, "parallel": 133}`
+- **`V26.12`:** Explicit mappings at the bottom of `/md/etc/motion_config.json` (plus `voice_bindings`):
+  - **`132`** (`follow_back`, `trail_tracking: true`) — **Tail / Behind Follow**
+  - **`133`** (`follow_side`, `parallel_tracking: true`) — **Parallel Follow**
+  - **`134`** (`follow_stop`, `tracking: false`) — **Stop Tracking**
+  - **`313`** (`voice_follow_me`, `313/follow_me_start.mba` + `trail_tracking: true`) — animated "Follow Me" start into Tail Follow
 
-Sending a fresh 64-byte `/cmd/motion/play_cmd` with `motion_id = 132` (**Tail / Behind Follow**) or `133` (**Parallel Follow**) while Beni is in Ego Mode with a locked person (`ego_active == 1`) natively hands off to `FollowState`. `md_function_v2` rejects the trigger automatically if Beni is outside a safe Ego context or has no fresh locked person.
+Sending a fresh 64-byte `/cmd/motion/play_cmd` with `motion_id = 132` (Tail Follow) or `133` (Parallel Follow) while Beni is in Ego Mode with a locked person (`ego_active == 1`) natively hands off to `FollowState`. `md_function_v2` rejects the trigger automatically if Beni is outside a safe Ego context or has no fresh locked person.
 
 ### Speed, Obstacle Avoidance & Auto Stair Climbing Controls
 
@@ -140,7 +140,7 @@ All custom behaviors live cleanly on the persistent `/blackbox/opt/` partition (
 - **Opt-in gate:** `/blackbox/opt/etc/enable_gesture_follow`
 - **How it works:**
   1. **Strict Ego-Mode Safety Gate:** Reads `/dev/shm/md_bus_v2__status_scheduler_status` and only evaluates poses when `current_mode == 1`, `sub_mode == 0`, `locked == 0`, `paused == 0`, and **`ego_active == 1`**. It will **never** fire while driving manually, in Desk Mode, or already actively tracking outdoors at speed.
-  2. **X-Arms Geometry Detector:** Reads 17-point COCO pose from `/dev/shm/md_bus_v2__data_target_person_keypoints` (already running at ~30 fps on the X5 BPU). Checks that shoulders, elbows, and wrists are confident (`c ≥ 0.35`), both forearm segments `(L_elbow→L_wrist)` and `(R_elbow→R_wrist)` intersect in front of the chest, and both wrists cross past each other (`≥ 15%` of shoulder width), held continuously for **`0.65 s`**.
+  2. **X-Arms Geometry Detector:** Reads 17-point COCO pose from `/dev/shm/md_bus_v2__data_target_person__keypoints` (already running at ~30 fps on the X5 BPU). Checks that shoulders, elbows, and wrists are confident (`c ≥ 0.35`), both forearm segments `(L_elbow→L_wrist)` and `(R_elbow→R_wrist)` intersect in front of the chest, and both wrists cross past each other (`≥ 15%` of shoulder width), held continuously for **`0.65 s`**.
   3. **Indoor-Safe Follow Handoff:** Before firing, uses `libmd_param_center.so` to ensure **`function.nav_level = 2`** (Obstacle Avoidance + Auto Stair Climbing ON) and caps **`md_function.manual.max_speed ≤ 1.2 m/s`** (clamping down only — never raising a lower limit), plays a happy astromech confirmation chirp, and publishes a 64-byte `/cmd/motion/play_cmd` with **`motion_id = 132`** (Tail/Behind Follow; configurable to `133` Parallel) and the locked person's `tracking_id`.
   4. **Safe Live Calibration:** Run `/blackbox/opt/bin/beni-gesture-follow --monitor` to watch live `ego_active` state and X-arms detection geometry in real time without triggering movement.
 

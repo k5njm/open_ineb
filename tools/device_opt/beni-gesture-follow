@@ -31,7 +31,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 SCHEDULER_SHM = "/dev/shm/md_bus_v2__status_scheduler_status"
-KEYPOINTS_SHM = "/dev/shm/md_bus_v2__data_target_person_keypoints"
+KEYPOINTS_SHM = "/dev/shm/md_bus_v2__data_target_person__keypoints"
 PARAM_DB_PATH = "/private/param_center/param.db"
 
 MOTION_FOLLOW_TAIL = 132      # motion_config.json follow_triggers.backward
@@ -91,27 +91,37 @@ class XArmsResult:
 
 
 def read_latest_shm_payload(path: str) -> tuple[int, bytes] | None:
-    """Read (seq, payload) from an md_bus_v2 shared-memory ring buffer."""
+    """Read (seq, payload) from an md_bus_v2 shared-memory ring buffer.
+
+    Supports both V26.11 (fmt=5, hdr=0x180) and V26.12+ (fmt=6, hdr u32 @ 0x38, e.g. 0x2c0).
+    """
     try:
+        st_size = os.path.getsize(path)
+        if st_size < 0x180:
+            return None
         with open(path, "rb") as f:
             hdr = f.read(64)
-            if len(hdr) < 32:
+            if len(hdr) < 64:
                 return None
             seq = struct.unpack_from("<Q", hdr, 0)[0]
             if seq == 0:
                 return None
-            hdr_size = struct.unpack_from("<I", hdr, 16)[0]
-            slot_stride = struct.unpack_from("<I", hdr, 20)[0]
-            slot_count = struct.unpack_from("<I", hdr, 28)[0]
-            if hdr_size < 32 or hdr_size > 4096 or slot_stride < 16 or slot_count == 0 or slot_count > 1024:
+            cap = struct.unpack_from("<I", hdr, 0x10)[0]
+            slot_size = struct.unpack_from("<I", hdr, 0x14)[0]
+            fmt_ver = struct.unpack_from("<I", hdr, 0x1C)[0]
+            hdr_size = 0x180
+            if fmt_ver >= 6:
+                off = struct.unpack_from("<I", hdr, 0x38)[0]
+                hdr_size = off if (0x180 <= off < st_size) else 0x2C0
+            if cap == 0 or slot_size < 8 or hdr_size + cap * slot_size > st_size:
                 return None
-            idx = (seq - 1) % slot_count
-            f.seek(hdr_size + idx * slot_stride)
-            slot = f.read(slot_stride)
+            idx = (seq - 1) % cap
+            f.seek(hdr_size + idx * slot_size)
+            slot = f.read(slot_size)
             if len(slot) < 8:
                 return None
             mlen = struct.unpack_from("<I", slot, 0)[0]
-            if mlen == 0 or 4 + mlen > len(slot):
+            if mlen == 0 or mlen > slot_size - 4 or 4 + mlen > len(slot):
                 return None
             return seq, slot[4 : 4 + mlen]
     except OSError:
