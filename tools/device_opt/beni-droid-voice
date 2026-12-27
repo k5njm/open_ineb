@@ -48,6 +48,7 @@ PERSONA_PARAMS: dict[str, dict[str, float]] = {
 }
 
 DROID_STYLES: tuple[str, ...] = (
+    "wakeup", "stretch", "settle",
     "affirmative", "excited", "happy", "curious", "alert", "sad", "playful",
     "giggle", "listening", "thinking", "fanfare", "scared", "sleepy", "smug",
     "indignant", "suspicious", "sheepish", "grumble", "purr", "greet", "negative",
@@ -139,7 +140,28 @@ def synthesize_wav(
     sr = sample_rate
 
     notes: list[tuple[float, float, float, float, dict[str, float]]] = []
-    if style_key == "listening":
+    if style_key == "wakeup":
+        # Warm sleepy-to-excited wake-up arc (330-1680 Hz, soft harmonics, zero screech)
+        notes = [
+            (0.145, 330 * pm, 390 * pm, 0.055, {"fm_rate": 6, "fm_depth": 0.025 * fm_s, "brightness": 0.14, "amp": 0.62}),
+            (0.195, 390 * pm, 640 * pm, 0.065, {"curve": 1.35, "fm_rate": 10, "fm_depth": 0.030 * fm_s, "brightness": 0.18, "amp": 0.72}),
+            (0.085, 720 * pm, 980 * pm, 0.028, {"brightness": 0.26, "amp": 0.80}),
+            (0.075, 920 * pm, 1260 * pm, 0.018, {"ring_hz": 210, "ring_mix": rm * 0.6, "brightness": 0.30, "amp": 0.85}),
+            (0.150, 1140 * pm, 1680 * pm, 0.020, {"curve": 1.25, "fm_rate": 24, "fm_depth": 0.065 * fm_s, "chatter": 18, "brightness": 0.36, "amp": 0.90}),
+        ]
+    elif style_key == "stretch":
+        # Cozy warm morning-stretch glide ("mmmmm-ahhh")
+        notes = [
+            (0.320, 320 * pm, 580 * pm, 0.045, {"curve": 1.30, "fm_rate": 11, "fm_depth": 0.035 * fm_s, "chatter": 14, "brightness": 0.18, "amp": 0.68}),
+            (0.220, 560 * pm, 430 * pm, 0.025, {"curve": 0.85, "fm_rate": 8, "fm_depth": 0.025 * fm_s, "brightness": 0.16, "amp": 0.60}),
+        ]
+    elif style_key == "settle":
+        # Gentle contented settle-in chirp ("bip-bwoop!")
+        notes = [
+            (0.075, 620 * pm, 880 * pm, 0.022, {"brightness": 0.24, "amp": 0.72}),
+            (0.110, 860 * pm, 1180 * pm, 0.020, {"curve": 1.20, "fm_rate": 16, "fm_depth": 0.04 * fm_s, "brightness": 0.28, "amp": 0.78}),
+        ]
+    elif style_key == "listening":
         notes = [
             (0.065, 980 * pm, 1480 * pm, 0.022, {"brightness": 0.45, "amp": 0.85}),
             (0.095, 1480 * pm, 2180 * pm, 0.018, {"curve": 1.35, "fm_rate": 18, "fm_depth": 0.05 * fm_s, "brightness": 0.55, "amp": 0.90}),
