@@ -26,7 +26,9 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import gzip
 import math
+import os
 import struct
 import subprocess
 import sys
@@ -335,6 +337,112 @@ def cmd_write_eyelids_csv(
     print(f"Wrote {len(lines)} frames ({len(lines) * frame_ms / 1000.0:.2f}s eyelids-opening) -> {dst}")
 
 
+def is_cool_white_pixel(r: int, g: int, b: int, w: int) -> bool:
+    """Detect stock cool-cyan/white eye pixels (W=0, B>=G>=R) while leaving
+    intentional saturated colors (red alerts, green/gold holiday, pure blue) untouched."""
+    if w != 0:
+        return False
+    mx = max(r, g, b)
+    if mx == 0:
+        return False
+    if b >= g - 2 and g >= r and (b - r) >= 1 and (r * 2.4 >= b or mx <= 8):
+        if mx > 12 and r == 0:
+            return False
+        return True
+    return False
+
+
+def find_mba_led_section(dec: bytes) -> tuple[int, int, int] | None:
+    """Locate the [u32 total_frames][u32 rle_count][rle_count * 59B] LED track inside an MBA1 payload."""
+    n = len(dec)
+    best: tuple[int, int, int] | None = None
+    for off in range(20, n - 67):
+        total_f, rle_n = struct.unpack_from("<II", dec, off)
+        if rle_n == 0 or rle_n > 20000 or total_f < rle_n or total_f > 200000:
+            continue
+        end = off + 8 + rle_n * 59
+        if end > n:
+            continue
+        r0 = dec[off + 8]
+        d0 = struct.unpack_from("<H", dec, off + 9)[0]
+        if r0 == 0 or d0 < 5 or d0 > 2000:
+            continue
+        tot = 0
+        ok = True
+        for i in range(rle_n):
+            eo = off + 8 + i * 59
+            rep = dec[eo]
+            dur = struct.unpack_from("<H", dec, eo + 1)[0]
+            if rep == 0 or dur < 5 or dur > 2000:
+                ok = False
+                break
+            tot += rep
+        if ok and tot == total_f:
+            if best is None or rle_n > best[2]:
+                best = (off, total_f, rle_n)
+    return best
+
+
+def cmd_retint_mba(target: Path, color: int, brightness: float = 1.0) -> None:
+    """Retint cool-white eye LED pixels inside one .mba file or an entire motions directory."""
+    col = scale_color(color, brightness)
+    tr = (col >> 24) & 0xFF
+    tg = (col >> 16) & 0xFF
+    tb = (col >> 8) & 0xFF
+    tw = col & 0xFF
+
+    paths = sorted(target.rglob("*.mba")) if target.is_dir() else [target]
+    modified = 0
+    total_px = 0
+    kept_px = 0
+
+    for p in paths:
+        raw = p.read_bytes()
+        if len(raw) < 16 or raw[:4] != b"MBA1":
+            continue
+        magic, ver, flags, ulen, clen = struct.unpack_from("<4sHHII", raw, 0)
+        try:
+            dec = bytearray(gzip.decompress(raw[16:]))
+        except Exception:
+            continue
+        if len(dec) != ulen:
+            continue
+        hit = find_mba_led_section(bytes(dec))
+        if hit is None:
+            continue
+        off, _tf, rle_n = hit
+        file_changed = 0
+        for i in range(rle_n):
+            eo = off + 8 + i * 59 + 3
+            for j in range(14):
+                po = eo + j * 4
+                r, g, b, w = dec[po], dec[po + 1], dec[po + 2], dec[po + 3]
+                if not (r | g | b | w):
+                    continue
+                if is_cool_white_pixel(r, g, b, w):
+                    t = max(r, g, b) / 255.0
+                    dec[po] = int(round(t * tr))
+                    dec[po + 1] = int(round(t * tg))
+                    dec[po + 2] = int(round(t * tb))
+                    dec[po + 3] = int(round(t * tw))
+                    file_changed += 1
+                else:
+                    kept_px += 1
+        if file_changed > 0:
+            gz = gzip.compress(bytes(dec), compresslevel=6)
+            out_bytes = struct.pack("<4sHHII", magic, ver, flags, len(dec), len(gz)) + gz
+            tmp = p.with_suffix(".mba.tmp")
+            tmp.write_bytes(out_bytes)
+            os.replace(tmp, p)
+            modified += 1
+            total_px += file_changed
+
+    print(
+        f"Retinted {modified}/{len(paths)} .mba files -> peak={col:08X} "
+        f"(cool_px={total_px}, preserved_color_px={kept_px})"
+    )
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Control Beni's 14 SK6812 RGBW eye LEDs.")
     ap.add_argument(
@@ -394,6 +502,10 @@ def main() -> int:
     p_ey.add_argument("--frames", type=int, default=300, help="Frame count at 20ms/frame (default 300 = 6.0s)")
     p_ey.add_argument("--color", default="warm", help="Target eye color preset or RRGGBB[WW] hex (default warm)")
 
+    p_mba = sub.add_parser("retint-mba", help="Retint cool-white eye tracks inside .mba motion file(s)")
+    p_mba.add_argument("target", type=Path, help="Path to a .mba file or motions directory (e.g. /md/etc/motions)")
+    p_mba.add_argument("color", nargs="?", default="warm", help="Target eye color preset or RRGGBB[WW] hex (default warm)")
+
     p_eff = sub.add_parser("effect", help="Control md_sys native CSV effect engine (/cmd/led/effect_ctrl)")
     p_eff.add_argument("action", choices=("play", "stop", "pause", "resume"))
     p_eff.add_argument("path", nargs="?", default="/md/etc/led_daily.csv")
@@ -412,6 +524,9 @@ def main() -> int:
         return 0
     if args.cmd == "eyelids-csv":
         cmd_write_eyelids_csv(args.dst, num_frames=args.frames, frame_ms=20, color=parse_color(args.color), brightness=br)
+        return 0
+    if args.cmd == "retint-mba":
+        cmd_retint_mba(args.target, parse_color(args.color), brightness=br)
         return 0
 
     if args.cmd == "effect":
