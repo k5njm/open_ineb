@@ -176,17 +176,30 @@ def read_scheduler_locked() -> int | None:
 def check_safety(min_soc: int = 15, wait_s: float = 0.0) -> tuple[bool, str]:
     deadline = time.monotonic() + max(0.0, wait_s)
     required = ("md_sys", "md_control", "md_function_v2")
+    prev_seq: int | None = None
+    tick_ok_count = 0
     while True:
         missing = [p for p in required if not is_daemon_running(p)]
         # Also wait until md_function_v2 has finished loading all ONNX/MNN models and its
-        # 50 Hz /cmd/control/ctrl_cmd loop is actively ticking (seq >= 35, ~0.7 s online).
+        # 50 Hz /cmd/control/ctrl_cmd loop is actively ticking right now (handles both cold
+        # boot AND resume from desk-mode where a stale SHM seq may linger briefly).
         ctrl_seq = read_shm_seq("/dev/shm/md_bus_v2__cmd_control_ctrl__cmd")
         if not missing and ctrl_seq >= 35:
-            break
+            if prev_seq is not None and ctrl_seq > prev_seq:
+                tick_ok_count += 1
+                if tick_ok_count >= 2:
+                    break
+            elif prev_seq is not None and ctrl_seq < prev_seq:
+                # SHM ring just reset by restarted md_function_v2
+                tick_ok_count = 0
+            prev_seq = ctrl_seq
+        else:
+            prev_seq = None
+            tick_ok_count = 0
         if time.monotonic() >= deadline:
             if missing:
                 return False, f"required daemon(s) not running: {', '.join(missing)}"
-            return False, f"md_function_v2 control loop not ready yet (ctrl_cmd seq={ctrl_seq})"
+            return False, f"md_function_v2 control loop not actively ticking (ctrl_cmd seq={ctrl_seq})"
         time.sleep(0.25)
 
     soc_bin = Path("/blackbox/opt/bin/beni-soc")

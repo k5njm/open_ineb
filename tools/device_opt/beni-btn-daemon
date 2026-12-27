@@ -28,6 +28,7 @@ from pathlib import Path
 SHM_KEY_EVENT = Path("/dev/shm/md_bus_v2__data_key_event")
 STUDIO_BIN = Path("/blackbox/opt/bin/beni-studio")
 DESK_BIN = Path("/blackbox/opt/bin/desk-mode")
+WAKEUP_BIN = Path("/blackbox/opt/bin/beni-wakeup")
 VOICE_BIN = Path("/blackbox/opt/bin/beni-droid-voice")
 LED_BIN = Path("/blackbox/opt/bin/beni-led")
 AUDIO_PLAYER = Path("/md/bin/test_audio_file_player")
@@ -226,11 +227,16 @@ def toggle_desk_mode() -> None:
         return
     in_desk = not is_proc_running("md_control") and not is_proc_running("md_camera")
     if in_desk:
-        log("Triple-tap -> exiting desk-mode (desk-mode off)")
+        log("Triple-tap -> exiting desk-mode (desk-mode off) + wake-up stretch")
         flash_eyes("green", 0.6)
         subprocess.run([str(DESK_BIN), "off"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        time.sleep(1.5)
-        play_sfx("wakeup", 0.65)
+        if WAKEUP_BIN.exists():
+            log("Running wake-up stand & stretch choreography...")
+            res = subprocess.run([str(WAKEUP_BIN), "--wait", "30"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            log(f"Wake-up choreography finished (rc={res.returncode})")
+        else:
+            time.sleep(1.5)
+            play_sfx("wakeup", 0.65)
     else:
         log("Triple-tap -> entering desk-mode (desk-mode on)")
         flash_eyes("blue", 0.6)
