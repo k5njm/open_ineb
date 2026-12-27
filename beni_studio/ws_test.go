@@ -3,7 +3,10 @@ package main
 import (
 	"bytes"
 	"encoding/binary"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -190,5 +193,128 @@ func TestSelfSignedTLSCertCreateAndReload(t *testing.T) {
 	}
 	if !bytes.Equal(c1.Certificate[0], c2.Certificate[0]) {
 		t.Fatal("expected cached cert reuse on reload")
+	}
+}
+
+func TestCSRFProtectionAndWebSocketOriginCheck(t *testing.T) {
+	okHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	protected := csrfProtect(okHandler)
+
+	cases := []struct {
+		name       string
+		method     string
+		path       string
+		host       string
+		origin     string
+		fetchSite  string
+		ctype      string
+		wantStatus int
+	}{
+		{
+			name:       "cross-origin Origin blocked on RC engage",
+			method:     http.MethodPost,
+			path:       "/api/ctrl/engage",
+			host:       "192.168.7.1:8090",
+			origin:     "https://evil.example",
+			ctype:      "application/json",
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			name:       "null Origin blocked on estop",
+			method:     http.MethodPost,
+			path:       "/api/ctrl/estop",
+			host:       "192.168.7.1:8090",
+			origin:     "null",
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			name:       "Sec-Fetch-Site cross-site blocked on DELETE",
+			method:     http.MethodDelete,
+			path:       "/api/sorties/sortie_0001",
+			host:       "192.168.7.1:8090",
+			fetchSite:  "cross-site",
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			name:       "text/plain CORS-safelisted POST blocked on JSON endpoint",
+			method:     http.MethodPost,
+			path:       "/api/ctrl/engage",
+			host:       "192.168.7.1:8090",
+			origin:     "http://192.168.7.1:8090",
+			fetchSite:  "same-origin",
+			ctype:      "text/plain; charset=utf-8",
+			wantStatus: http.StatusUnsupportedMediaType,
+		},
+		{
+			name:       "same-origin JSON POST allowed",
+			method:     http.MethodPost,
+			path:       "/api/ctrl/engage",
+			host:       "192.168.7.1:8090",
+			origin:     "http://192.168.7.1:8090",
+			fetchSite:  "same-origin",
+			ctype:      "application/json; charset=utf-8",
+			wantStatus: http.StatusOK,
+		},
+		{
+			name:       "same-origin bodyless POST allowed",
+			method:     http.MethodPost,
+			path:       "/api/ctrl/estop",
+			host:       "192.168.7.1:8090",
+			origin:     "http://192.168.7.1:8090",
+			fetchSite:  "same-origin",
+			wantStatus: http.StatusOK,
+		},
+		{
+			name:       "same-origin multipart upload allowed",
+			method:     http.MethodPost,
+			path:       "/api/media/upload",
+			host:       "192.168.7.1:8090",
+			origin:     "http://192.168.7.1:8090",
+			fetchSite:  "same-origin",
+			ctype:      "multipart/form-data; boundary=abc",
+			wantStatus: http.StatusOK,
+		},
+		{
+			name:       "GET navigation allowed even with cross-site Sec-Fetch-Site",
+			method:     http.MethodGet,
+			path:       "/",
+			host:       "192.168.7.1:8090",
+			fetchSite:  "cross-site",
+			wantStatus: http.StatusOK,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(tc.method, "http://"+tc.host+tc.path, strings.NewReader("{}"))
+			req.Host = tc.host
+			if tc.origin != "" {
+				req.Header.Set("Origin", tc.origin)
+			}
+			if tc.fetchSite != "" {
+				req.Header.Set("Sec-Fetch-Site", tc.fetchSite)
+			}
+			if tc.ctype != "" {
+				req.Header.Set("Content-Type", tc.ctype)
+			}
+			rec := httptest.NewRecorder()
+			protected.ServeHTTP(rec, req)
+			if rec.Code != tc.wantStatus {
+				t.Fatalf("got status %d, want %d (body=%q)", rec.Code, tc.wantStatus, rec.Body.String())
+			}
+		})
+	}
+
+	// Verify WebSocket upgrade blocks cross-origin requests before hijacking
+	wsReq := httptest.NewRequest(http.MethodGet, "http://192.168.7.1:8090/ws/front/hevc", nil)
+	wsReq.Host = "192.168.7.1:8090"
+	wsReq.Header.Set("Upgrade", "websocket")
+	wsReq.Header.Set("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+	wsReq.Header.Set("Origin", "https://evil.example")
+	wsRec := httptest.NewRecorder()
+	if _, _, err := upgradeWebSocket(wsRec, wsReq); err == nil || wsRec.Code != http.StatusForbidden {
+		t.Fatalf("expected cross-origin WS upgrade to fail with 403, got code=%d err=%v", wsRec.Code, err)
 	}
 }

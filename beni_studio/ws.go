@@ -242,6 +242,10 @@ func writeWSFrame(w io.Writer, opcode byte, payload []byte) error {
 
 // upgradeWebSocket performs a zero-dependency RFC 6455 HTTP/1.1 WebSocket upgrade.
 func upgradeWebSocket(w http.ResponseWriter, r *http.Request) (net.Conn, *bufio.ReadWriter, error) {
+	if !isSameOriginRequest(r) {
+		http.Error(w, "cross-origin websocket forbidden", http.StatusForbidden)
+		return nil, nil, fmt.Errorf("cross-origin websocket rejected")
+	}
 	if !strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
 		http.Error(w, "websocket upgrade required", http.StatusUpgradeRequired)
 		return nil, nil, fmt.Errorf("missing Upgrade: websocket")
