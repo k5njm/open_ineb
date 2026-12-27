@@ -378,19 +378,20 @@ func (s *LedStore) DeleteCustom(name string) error {
 type LedController struct {
 	store *LedStore
 
-	mu         sync.Mutex
-	mode       string // "idle", "hold", "playing"
-	activeName string
-	curLEDs    [14]uint32
-	playFrames []LedFrame
-	playLoop   bool
-	playIdx    int
-	playNextAt time.Time
-	brightness float64
-	seq        uint32
-	proc       *exec.Cmd
-	stdin      io.WriteCloser
-	stopCh     chan struct{}
+	mu          sync.Mutex
+	mode        string // "idle", "hold", "playing", "native"
+	activeName  string
+	curLEDs     [14]uint32
+	playFrames  []LedFrame
+	playLoop    bool
+	playIdx     int
+	playNextAt  time.Time
+	brightness  float64
+	seq         uint32
+	proc        *exec.Cmd
+	stdin       io.WriteCloser
+	stopCh      chan struct{}
+	lastNativeH time.Time
 }
 
 func NewLedController(store *LedStore) *LedController {
@@ -539,6 +540,14 @@ func (lc *LedController) loop() {
 					lc.sendFrameLocked(lc.curLEDs)
 					lastPush = now
 				}
+			case "native":
+				// Send action=4 heartbeat periodically so md_sys keeps playing custom infinite CSVs
+				if now.Sub(lc.lastNativeH) >= 2*time.Second {
+					lc.lastNativeH = now
+					go func() {
+						_ = lc.PublishNativeEffect(4, 0, "")
+					}()
+				}
 			}
 			lc.mu.Unlock()
 		}
@@ -614,10 +623,20 @@ func (lc *LedController) HandleFile(w http.ResponseWriter, r *http.Request, name
 			return
 		}
 		reloaded := false
-		if body.ApplyNative || name == "led_daily.csv" {
+		if name == "led_daily.csv" {
+			lc.mu.Lock()
+			lc.mode = "idle"
+			lc.stopProcLocked()
+			lc.mu.Unlock()
+			if lc.HotReloadDaily() == nil {
+				reloaded = true
+			}
+		} else if body.ApplyNative {
 			if p, err := lc.store.safePath(name); err == nil {
 				lc.mu.Lock()
-				lc.mode = "idle"
+				lc.mode = "native"
+				lc.activeName = name
+				lc.lastNativeH = time.Now()
 				lc.stopProcLocked()
 				lc.mu.Unlock()
 				if lc.PublishNativeEffect(0, 0, p) == nil {
@@ -654,13 +673,28 @@ func (lc *LedController) PublishNativeEffect(action, playCount uint8, csvPath st
 	return nil
 }
 
+// HotReloadDaily kicks md_sys into re-reading /md/etc/led_daily.csv from disk with zero
+// daemon restart by playing a 1-frame (20ms) finite CSV (play_count=1) under /md/etc/.
+// Calling action=0 on led_daily.csv directly is a no-op when DAILY is already active.
+func (lc *LedController) HotReloadDaily() error {
+	kickPath := filepath.Join(lc.store.Dir, ".led_reload_kick.csv")
+	frame := LedFrame{DurationMS: 20}
+	if loaded, _, _, err := lc.store.Load("led_daily.csv"); err == nil && len(loaded) > 0 {
+		frame.LEDs = loaded[0].LEDs
+	}
+	if err := os.WriteFile(kickPath, []byte(FormatLedCSV([]LedFrame{frame})), 0644); err != nil {
+		return err
+	}
+	return lc.PublishNativeEffect(0, 1, kickPath)
+}
+
 func (lc *LedController) HandleEffect(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "POST required", http.StatusMethodNotAllowed)
 		return
 	}
 	var body struct {
-		Action    uint8  `json:"action"`     // 0=play_csv, 1=stop, 2=pause, 3=resume
+		Action    uint8  `json:"action"`     // 0=play_csv, 1=stop, 2=pause, 3=resume, 4=heartbeat
 		PlayCount uint8  `json:"play_count"` // 0=infinite loop
 		Name      string `json:"name"`       // e.g. "led_daily.csv"
 	}
@@ -668,8 +702,8 @@ func (lc *LedController) HandleEffect(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	if body.Action > 3 {
-		http.Error(w, "action must be 0..3", http.StatusBadRequest)
+	if body.Action > 4 {
+		http.Error(w, "action must be 0..4", http.StatusBadRequest)
 		return
 	}
 	var fullPath string
@@ -694,9 +728,25 @@ func (lc *LedController) HandleEffect(w http.ResponseWriter, r *http.Request) {
 	lc.stopProcLocked()
 	lc.mu.Unlock()
 
+	if body.Action == 0 && body.Name == "led_daily.csv" {
+		if err := lc.HotReloadDaily(); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		writeJSON(w, map[string]any{"ok": true, "action": 0, "hot_reloaded": true, "path": fullPath})
+		return
+	}
+
 	if err := lc.PublishNativeEffect(body.Action, body.PlayCount, fullPath); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
+	}
+	if body.Action == 0 && body.PlayCount == 0 {
+		lc.mu.Lock()
+		lc.mode = "native"
+		lc.activeName = body.Name
+		lc.lastNativeH = time.Now()
+		lc.mu.Unlock()
 	}
 	writeJSON(w, map[string]any{"ok": true, "action": body.Action, "play_count": body.PlayCount, "path": fullPath})
 }
@@ -710,13 +760,11 @@ func (lc *LedController) HandleRestore(w http.ResponseWriter, r *http.Request, n
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	// If restoring led_daily.csv, hot-reload md_sys native idle eyes immediately
+	// If restoring led_daily.csv, hot-reload md_sys native idle eyes immediately via 1-frame kick
 	reloaded := false
 	if name == "led_daily.csv" {
-		if p, err := lc.store.safePath(name); err == nil {
-			if lc.PublishNativeEffect(0, 0, p) == nil {
-				reloaded = true
-			}
+		if lc.HotReloadDaily() == nil {
+			reloaded = true
 		}
 	}
 	writeJSON(w, map[string]any{"ok": true, "restored": name, "hot_reloaded": reloaded})
@@ -812,10 +860,14 @@ func (lc *LedController) HandleStop(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	lc.mu.Lock()
+	wasNative := lc.mode == "native"
 	lc.mode = "idle"
 	lc.activeName = ""
 	lc.playFrames = nil
 	lc.stopProcLocked()
 	lc.mu.Unlock()
+	if wasNative {
+		_ = lc.PublishNativeEffect(1, 0, "")
+	}
 	writeJSON(w, map[string]any{"ok": true, "mode": "idle"})
 }
