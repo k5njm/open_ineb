@@ -289,12 +289,13 @@ func main() {
 		}
 		rc.HandleEStop(w, r)
 	})
+	restartCam := makeRestartCameraHandler(live)
 	mux.HandleFunc("/api/system/restart-camera", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			http.Error(w, "POST required", http.StatusMethodNotAllowed)
 			return
 		}
-		handleRestartCamera(w, r)
+		restartCam(w, r)
 	})
 	deskPost := makeDeskModePostHandler(rc, live)
 	mux.HandleFunc("/api/system/desk-mode", func(w http.ResponseWriter, r *http.Request) {

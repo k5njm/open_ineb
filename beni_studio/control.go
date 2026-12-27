@@ -305,14 +305,23 @@ func (rc *RemoteController) HandleEStop(w http.ResponseWriter, r *http.Request) 
 	writeJSON(w, map[string]any{"estop": true, "engaged": false})
 }
 
-func handleRestartCamera(w http.ResponseWriter, r *http.Request) {
-	cmd := exec.Command("/usr/bin/mdctl.sh", "restart", "md_camera")
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		http.Error(w, string(out)+": "+err.Error(), http.StatusInternalServerError)
-		return
+var restartCameraCmd = func() *exec.Cmd {
+	return exec.Command("/usr/bin/mdctl.sh", "restart", "md_camera")
+}
+
+func makeRestartCameraHandler(live *LiveEngine) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		cmd := restartCameraCmd()
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			http.Error(w, string(out)+": "+err.Error(), http.StatusInternalServerError)
+			return
+		}
+		if live != nil {
+			live.ResetRings()
+		}
+		writeJSON(w, map[string]any{"ok": true, "output": string(out)})
 	}
-	writeJSON(w, map[string]any{"ok": true, "output": string(out)})
 }
 
 const deskModeBin = "/blackbox/opt/bin/desk-mode"

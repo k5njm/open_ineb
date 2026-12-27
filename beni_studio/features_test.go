@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -331,5 +332,23 @@ func TestSafeMediaPathAndUploadRejectsXSSAndControlChars(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(tmpDir, "safe_clip-1.wav")); err != nil {
 		t.Fatalf("uploaded file missing: %v", err)
+	}
+}
+
+func TestRestartCameraResetsLiveEngineRings(t *testing.T) {
+	orig := restartCameraCmd
+	restartCameraCmd = func() *exec.Cmd { return exec.Command("true") }
+	t.Cleanup(func() { restartCameraCmd = orig })
+
+	live := NewLiveEngine(8, 5, 20)
+	before := atomic.LoadInt64(&live.ringGen)
+	h := makeRestartCameraHandler(live)
+	rec := httptest.NewRecorder()
+	h(rec, httptest.NewRequest(http.MethodPost, "/api/system/restart-camera", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	if after := atomic.LoadInt64(&live.ringGen); after != before+1 {
+		t.Fatalf("expected ringGen to increment from %d to %d, got %d", before, before+1, after)
 	}
 }
