@@ -840,12 +840,12 @@ function applyRobotPose({ height = 16, roll = 0, gimbal_pitch = 0, gimbal_yaw = 
   if (useUrdfRig) {
     // Official Open-Beni URDF rig (base_z in 0.084m .. 0.166m, neutral height=16 -> 0.126m)
     // Hardware-verified against live video:
-    //  - roll > 0 leans to Beni's LEFT (viewer's RIGHT) -> URDF rotation.x < 0
+    //  - roll > 0 leans to Beni's RIGHT (viewer's LEFT) -> URDF rotation.x > 0
     //  - Lateral weight shift baseY = -dropAvg * sin(rollRad) keeps wheels planted on the
     //    floor with zero sideways sliding while Beni shifts his torso over the bent leg!
     //  - Beni has a 1-DOF gimbal (head_yaw_joint only); bit 3 is heavily damped body pitch.
     const baseZ = 0.084 + (Math.max(0, Math.min(31, height)) / 31.0) * 0.082 + jump_h;
-    const rollRad = -roll * 0.30;
+    const rollRad = roll * 0.30;
     const bodyPitchRad = -gimbal_pitch * 0.05;
     const dropAvg = Math.max(0.044, (baseZ - jump_h) - URDF_WHEEL_R);
     const baseY = -dropAvg * Math.sin(rollRad);
@@ -878,7 +878,7 @@ function applyRobotPose({ height = 16, roll = 0, gimbal_pitch = 0, gimbal_yaw = 
     beniRoot.position.set(posX, 0, posZ);
     beniRoot.rotation.y = -heading;
     torsoGroup.position.set(0, torsoY, 0);
-    torsoGroup.rotation.set(-gimbal_pitch * 0.14, 0, roll * 0.65);
+    torsoGroup.rotation.set(-gimbal_pitch * 0.05, 0, -roll * 0.30);
     gimbalYawGroup.rotation.y = -gimbal_yaw * 1.10;
     gimbalPitchGroup.rotation.x = 0;
 
