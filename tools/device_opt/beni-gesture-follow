@@ -27,7 +27,9 @@ import signal
 import struct
 import subprocess
 import sys
+import threading
 import time
+import wave
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
@@ -770,6 +772,97 @@ def build_audio_play_file_packet(
 
 
 VOICE_TMP_CACHE_DIR = Path("/tmp/beni_voice")
+_KWS_LOCK = threading.Lock()
+_KWS_RESUME_DEADLINE = 0.0
+_KWS_TIMER: threading.Timer | None = None
+_KWS_SEQ = 1
+
+
+def build_kws_enabled_packet(
+    enabled: bool,
+    seq: int,
+    *,
+    source_id: int = 0x20,
+    mono_ns: int | None = None,
+    real_ns: int | None = None,
+) -> bytes:
+    """Build a 184-byte /cmd/common/set_parameter_req frame toggling md_audio KWS_ENABLED.
+
+    Verified against V26.12 md_audio @ 0x42478c..0x4248b4:
+      +44 u8  target_module = 4 (md_audio)
+      +46 u16 param_id      = 5 (KWS_ENABLED)
+      +48 u8  value_type    = 2 (uint8/bool)
+      +49 u8  value_len     = 1
+      +50 u8  value         = 0 or 1
+    """
+    if mono_ns is None:
+        mono_ns = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
+    if real_ns is None:
+        real_ns = time.time_ns()
+    hdr = struct.pack(
+        "<4BIIIQQQ",
+        1, 2, 0, 0,
+        source_id & 0xFFFFFFFF,
+        seq & 0xFFFFFFFF,
+        184,
+        mono_ns,
+        real_ns,
+        real_ns,
+    )
+    body = struct.pack("<IBxHBBB", 0, 4, 5, 2, 1, 1 if enabled else 0).ljust(144, b"\x00")
+    pkt = hdr + body
+    assert len(pkt) == 184
+    return pkt
+
+
+def _publish_kws_enabled(enabled: bool) -> bool:
+    global _KWS_SEQ
+    seq = _KWS_SEQ
+    _KWS_SEQ += 1
+    pkt = build_kws_enabled_packet(enabled, seq=seq)
+    try:
+        proc = subprocess.run(
+            [
+                "/md/bin/md_busmon",
+                "topic",
+                "publish",
+                "-t",
+                "/cmd/common/set_parameter_req",
+                "--stdin-hex",
+                "--on-full",
+                "drop",
+            ],
+            input=(pkt.hex() + "\n").encode(),
+            env=build_md_env(),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=2,
+            check=False,
+        )
+        return proc.returncode == 0
+    except Exception:
+        return False
+
+
+def mute_kws_for(duration_s: float) -> None:
+    """Temporarily pause md_audio's wake-word KWS so Beni never self-wakes on his own name."""
+    global _KWS_RESUME_DEADLINE, _KWS_TIMER
+    hold_s = max(0.8, min(duration_s, 10.0))
+    now = time.monotonic()
+    with _KWS_LOCK:
+        _KWS_RESUME_DEADLINE = max(_KWS_RESUME_DEADLINE, now + hold_s)
+        if _KWS_TIMER is not None:
+            _KWS_TIMER.cancel()
+        _publish_kws_enabled(False)
+
+        def _resume() -> None:
+            with _KWS_LOCK:
+                if time.monotonic() + 0.05 >= _KWS_RESUME_DEADLINE:
+                    _publish_kws_enabled(True)
+
+        _KWS_TIMER = threading.Timer(max(0.1, _KWS_RESUME_DEADLINE - now), _resume)
+        _KWS_TIMER.daemon = True
+        _KWS_TIMER.start()
 
 
 def stage_audio_for_md_audio(wav_path: Path) -> Path:
@@ -792,6 +885,14 @@ def play_voice_clip(wav_path: str, seq: int, *, fallback_style: str = "happy", v
     p = Path(wav_path)
     if p.is_file():
         staged = stage_audio_for_md_audio(p)
+        dur = 3.5
+        try:
+            with wave.open(str(staged), "rb") as w:
+                dur = w.getnframes() / float(max(1, w.getframerate()))
+        except Exception:
+            pass
+        # Pause wake-word KWS during playback (+0.7s echo tail) so saying "Beni" never triggers WakeWordTurn
+        mute_kws_for(dur + 0.7)
         pkt = build_audio_play_file_packet(str(staged), seq=seq)
         try:
             proc = subprocess.run(

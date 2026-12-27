@@ -313,3 +313,16 @@ def test_audio_play_file_packet_layout():
     assert struct.unpack_from("<III", pkt, 4) == (0x20, 5, 176)
     assert struct.unpack_from("<QQQIHB", pkt, 16) == (111, 222, 222, 5, 0xFFFF, 1)
     assert pkt[47:].startswith(b"/blackbox/opt/share/voice/companion_intro.wav\x00")
+
+
+def test_kws_enabled_set_parameter_packet_layout():
+    pkt0 = mod.build_kws_enabled_packet(False, seq=9, mono_ns=100, real_ns=200)
+    pkt1 = mod.build_kws_enabled_packet(True, seq=10, mono_ns=101, real_ns=201)
+    assert len(pkt0) == 184 and len(pkt1) == 184
+    assert pkt0[0:4] == b"\x01\x02\x00\x00"
+    assert struct.unpack_from("<III", pkt0, 4) == (0x20, 9, 184)
+    assert pkt0[44] == 4  # target_module = md_audio
+    assert struct.unpack_from("<H", pkt0, 46)[0] == 5  # param_id = KWS_ENABLED
+    assert struct.unpack_from("<H", pkt0, 48)[0] == 0x0102  # type=2, len=1
+    assert pkt0[50] == 0
+    assert pkt1[50] == 1
