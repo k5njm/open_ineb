@@ -767,10 +767,10 @@ function startFrontWebCodecs(target) {
   if (cv) cv.style.display = 'block';
   const ctx = cv ? cv.getContext('2d', { alpha: false, desynchronized: true }) : null;
 
-  const fallback = (why) => {
+  const fallback = (why, disableWC = false) => {
     console.warn('[front-wc] falling back to MJPEG:', why);
     if (frontTarget === target && frontActiveMode === 'webcodecs') {
-      wcHevcConfig = null;
+      if (disableWC) wcHevcConfig = null;
       startFrontMJPEG(target);
     }
   };
@@ -802,7 +802,7 @@ function startFrontWebCodecs(target) {
     });
     frontDecoder.configure(wcHevcConfig);
   } catch (err) {
-    fallback(err.message || 'configure failed');
+    fallback(err.message || 'configure failed', true);
     return;
   }
 

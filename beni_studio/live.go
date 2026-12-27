@@ -636,6 +636,8 @@ func (e *LiveEngine) runFrontLoop() {
 		if mjpegV == 0 && wsV == 0 {
 			if activeSrc != "" {
 				activeSrc = ""
+				cachedParams = nil
+				e.frontHevc.ClearLastKey()
 				e.setFrontSource("idle")
 			}
 			if !e.sleep(120 * time.Millisecond) {
@@ -705,6 +707,7 @@ func (e *LiveEngine) runFrontLoop() {
 		if wantSrc != activeSrc {
 			activeSrc = wantSrc
 			cachedParams = nil
+			e.frontHevc.ClearLastKey()
 			e.setFrontSource(activeSrc)
 			ring.lastSeq, buf = seekLatestKeyframe(ring, parseFn, buf)
 			if ff != nil {

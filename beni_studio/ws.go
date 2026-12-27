@@ -117,6 +117,17 @@ func (h *HevcHub) LastKey() *HevcPacket {
 func (h *HevcHub) ClearLastKey() {
 	h.mu.Lock()
 	h.lastKey = nil
+	for c := range h.clients {
+		c.needKey = true
+		for {
+			select {
+			case <-c.ch:
+			default:
+				goto drained
+			}
+		}
+	drained:
+	}
 	h.mu.Unlock()
 }
 

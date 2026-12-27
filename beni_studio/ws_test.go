@@ -179,6 +179,29 @@ done:
 	if last == nil || last.Seq != 16 || !last.IsKey || last.Wire[0]&HevcFlagMain60FPS == 0 {
 		t.Fatalf("expected clean resync on keyframe 16, got %+v", last)
 	}
+
+	// ClearLastKey (used on idle & source switch) must clear cached keyframe and force existing clients to wait for a new keyframe
+	hub.ClearLastKey()
+	if hub.LastKey() != nil {
+		t.Fatal("expected LastKey() == nil after ClearLastKey")
+	}
+	// Delta from new source must be dropped until a fresh keyframe arrives
+	hub.Publish(BuildHevcPacket(makeAnnexBNAL(1, []byte{17}), 17, 17000, 960, 720, false, false, false))
+	select {
+	case p := <-c.ch:
+		t.Fatalf("expected delta after ClearLastKey to be skipped, got seq=%d", p.Seq)
+	default:
+	}
+	k18 := BuildHevcPacket(makeAnnexBNAL(19, []byte{18}), 18, 18000, 960, 720, true, false, true)
+	hub.Publish(k18)
+	select {
+	case p := <-c.ch:
+		if p.Seq != 18 || !p.IsKey {
+			t.Fatalf("expected new keyframe seq=18, got %+v", p)
+		}
+	default:
+		t.Fatal("expected client to receive new keyframe after ClearLastKey")
+	}
 }
 
 func TestSelfSignedTLSCertCreateAndReload(t *testing.T) {
