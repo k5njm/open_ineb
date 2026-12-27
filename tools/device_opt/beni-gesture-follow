@@ -22,6 +22,7 @@ import argparse
 import ctypes
 import math
 import os
+import shutil
 import signal
 import struct
 import subprocess
@@ -768,11 +769,30 @@ def build_audio_play_file_packet(
     return pkt
 
 
+VOICE_TMP_CACHE_DIR = Path("/tmp/beni_voice")
+
+
+def stage_audio_for_md_audio(wav_path: Path) -> Path:
+    """Ensure WAV sits under /tmp or /md so md_audio's path allowlist accepts it."""
+    s = str(wav_path)
+    if s.startswith(("/tmp/", "/md/")):
+        return wav_path
+    VOICE_TMP_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    dst = VOICE_TMP_CACHE_DIR / wav_path.name
+    st = wav_path.stat()
+    if not dst.exists() or dst.stat().st_size != st.st_size or int(dst.stat().st_mtime) != int(st.st_mtime):
+        tmp = dst.with_suffix(".tmp")
+        shutil.copy2(wav_path, tmp)
+        os.replace(tmp, dst)
+    return dst
+
+
 def play_voice_clip(wav_path: str, seq: int, *, fallback_style: str = "happy", volume: float = 0.75) -> bool:
     """Play a local 48 kHz WAV via md_audio SHM (/cmd/audio/play_file_req), or fallback chirp."""
     p = Path(wav_path)
     if p.is_file():
-        pkt = build_audio_play_file_packet(str(p), seq=seq)
+        staged = stage_audio_for_md_audio(p)
+        pkt = build_audio_play_file_packet(str(staged), seq=seq)
         try:
             proc = subprocess.run(
                 [

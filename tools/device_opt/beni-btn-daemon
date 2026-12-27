@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import math
 import os
+import shutil
 import signal
 import struct
 import subprocess
@@ -248,6 +249,24 @@ def play_tap_beep(tap_num: int, wavs: list[Path], s32s: list[Path]) -> None:
         pass
 
 
+VOICE_TMP_CACHE_DIR = Path("/tmp/beni_voice")
+
+
+def _stage_for_md_audio(wav_path: Path) -> Path:
+    """Mirror WAV outside /tmp or /md into /tmp/beni_voice so md_audio's path allowlist accepts it."""
+    s = str(wav_path)
+    if s.startswith(("/tmp/", "/md/")):
+        return wav_path
+    VOICE_TMP_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    dst = VOICE_TMP_CACHE_DIR / wav_path.name
+    st = wav_path.stat()
+    if not dst.exists() or dst.stat().st_size != st.st_size or int(dst.stat().st_mtime) != int(st.st_mtime):
+        tmp = dst.with_suffix(".tmp")
+        shutil.copy2(wav_path, tmp)
+        os.replace(tmp, dst)
+    return dst
+
+
 def play_voice_prompt(slug: str, fallback_sfx: str, *, wait: bool = False) -> None:
     """Play a pre-rendered custom voice prompt from /blackbox/opt/share/voice/{slug}.{wav,s32}.
 
@@ -258,11 +277,12 @@ def play_voice_prompt(slug: str, fallback_sfx: str, *, wait: bool = False) -> No
     s32_path = VOICE_PROMPT_DIR / f"{slug}.s32"
     try:
         if is_proc_running("md_audio") and wav_path.exists():
-            if AUDIO_PUB.play(wav_path):
+            staged = _stage_for_md_audio(wav_path)
+            if AUDIO_PUB.play(staged):
                 if wait:
-                    # 48kHz stereo S16_LE = 192,000 bytes/sec
-                    dur = max(0.2, (wav_path.stat().st_size - 44) / 192000.0) + 0.15
-                    time.sleep(min(dur, 4.0))
+                    with wave.open(str(staged), "rb") as w:
+                        dur = w.getnframes() / float(max(1, w.getframerate()))
+                    time.sleep(min(max(0.2, dur) + 0.15, 4.5))
                 return
         if not is_proc_running("md_audio") and s32_path.exists():
             cmd = ["aplay", "-q", "-D", "hw:1,1", "-t", "raw", "-f", "S32_LE", "-r", "48000", "-c", "2", str(s32_path)]
