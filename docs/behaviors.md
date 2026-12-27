@@ -148,6 +148,11 @@ All custom behaviors live cleanly on the persistent `/blackbox/opt/` partition (
   4. **Session-Scoped Hands-Free Stop (`134`):** Only during an indoor follow session started by this daemon (`self_started_follow == True` and `current_mode == 1, sub_mode != 0, ego_active == 0`), raising **both hands overhead** (wrists clearly above head/shoulders and uncrossed) for `0.75 s` flashes an **amber** eye double pulse (`FF800000`), plays a **`settle`** chirp, and sends **`motion_id = 134`** (`follow_stop`, `tracking: false`) to return cleanly to Ego Mode. Outdoor/app/RC follow sessions are never intercepted.
   5. **Safe Live Calibration:** Run `/blackbox/opt/bin/beni-gesture-follow --monitor` to watch live `ego_active` state and pose geometry without triggering movement.
 
-### 6.5 Desk Mode & Auto Room-Light Eye Dimming
+### 6.5 Live Cross-Fading Eye Music Visualizer (`beni-eye-viz`)
+- **Tools:** [`tools/device_opt/beni-eye-viz`](../tools/device_opt/beni-eye-viz) + [`tools/device_opt/init.d/40-eye-viz.sh`](../tools/device_opt/init.d/40-eye-viz.sh)
+- **Opt-in gate:** `/blackbox/opt/etc/enable_eye_viz`
+- **How it works:** Reads `md_audio`'s 50 Hz LSTM+DBN beat tracker on `/dev/shm/md_bus_v2__status_audio_rhythm` (`bpm @ +80`, `beat_confidence @ +84`, `music_score @ +88`, `beat_locked @ +92`, `energy_fast @ +104`, `energy_norm @ +112`). When room music is active in Ego Mode, renders 30 Hz 14-pixel RGBW frames over `/cmd/led/ctrl_oneway` and smoothly cross-fades (`2.2 s`) every 16 beats between **Radial Beat Bloom**, **3-Row Dual-Eye VU Meter**, and **BPM-Locked Comet Spinner** — fading cleanly back to warm-white daily eyes when the song stops. Also supports `--demo <BPM>` and `--always` for instant preview.
+
+### 6.6 Desk Mode & Auto Room-Light Eye Dimming
 - **Desk Mode ([`tools/device_opt/desk-mode`](../tools/device_opt/desk-mode)):** Checks `/status/scheduler/status` (`locked`) via `beni-wakeup --sit` and smoothly folds Beni into a controlled Sit/Stow pose if standing before stopping heavy vision/locomotion daemons, dropping CPU/BPU/GPU/DDR to `powersave`, and optionally powering down the A350 (`--deep`) for cool, quiet bench development over SSH.
 - **Auto Room-Light Eye Dimming (`beni_studio/eye_lighting.go`, adapted from [saphid/beni-lab](https://github.com/saphid/beni-lab)):** Samples 10–90th percentile trimmed-mean camera luma and smoothly scales eye LED brightness (`0.10..0.95`) for comfortable indoor lighting.
