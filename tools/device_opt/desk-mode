@@ -1,0 +1,146 @@
+#!/bin/bash
+# Low-power SSH-accessible "Desk Mode" for Beni (Horizon X5 + A350).
+# Usage:
+#   desk-mode on [--deep]   Enter low-power desk mode (--deep also powers off A350 camera SoC & SoftAP)
+#   desk-mode off           Restore full performance clocks, A350 camera SoC, & robot daemon stack
+#   desk-mode status        Show mode, clocks, A350 state, thermals, fan, SOC, and /md proc count
+set -u
+
+STATE_FILE="/run/beni_desk_mode"
+
+# Note: intentionally excludes md_sys and md_netmanager so SSH, Wi-Fi STA,
+# and PMU monitoring never bounce when entering or leaving desk mode.
+HEAVY_APPS=(
+    md_pnl md_control md_relay md_function_v2 md_pose_estimate
+    md_aruco_localization md_camera md_audio md_videotrans
+    md_blackbox md_busmon md_uwb_loc md_analytics md_gateway
+    md_media_server md_snapback md_hmsd md_upgrade md_admin
+    md_open
+)
+
+set_govs_desk() {
+    echo powersave > /sys/devices/system/cpu/cpufreq/policy0/scaling_governor 2>/dev/null || true
+    for d in /sys/class/devfreq/3a000000.bpu /sys/class/devfreq/3c000000.gc8000 /sys/class/devfreq/soc:ddrc-freq; do
+        [ -w "$d/governor" ] && echo powersave > "$d/governor" 2>/dev/null || true
+    done
+}
+
+set_govs_perf() {
+    echo performance > /sys/devices/system/cpu/cpufreq/policy0/scaling_governor 2>/dev/null || true
+    for d in /sys/class/devfreq/3a000000.bpu /sys/class/devfreq/3c000000.gc8000 /sys/class/devfreq/soc:ddrc-freq; do
+        [ -w "$d/governor" ] && echo performance > "$d/governor" 2>/dev/null || true
+    done
+}
+
+ensure_wifi() {
+    if ! ip -4 addr show wlan0 2>/dev/null | grep -q "inet " && [ -x /blackbox/opt/bin/join-wifi ]; then
+        /blackbox/opt/bin/join-wifi >/dev/null 2>&1 || true
+        sleep 4
+    fi
+    local CH SRC HW_MODE
+    CH=$(iw dev wlan0 info 2>/dev/null | awk '/channel/{print $2; exit}')
+    SRC="/tmp/hostapd.orig.conf"
+    [ -f "$SRC" ] || SRC="/tmp/hostapd.conf"
+    if [ -n "${CH:-}" ] && [ -f "$SRC" ] && ! pgrep -f hostapd >/dev/null 2>&1; then
+        HW_MODE="a"
+        [ "$CH" -le 14 ] 2>/dev/null && HW_MODE="g"
+        grep -v '^ht_capab=' "$SRC" \
+            | sed -e "s/^channel=.*/channel=${CH}/" -e "s/^hw_mode=.*/hw_mode=${HW_MODE}/" \
+            > /tmp/hostapd_sync.conf
+        chmod 600 /tmp/hostapd_sync.conf
+        ip addr add 192.168.7.1/24 dev wlan1 2>/dev/null || true
+        ip link set wlan1 up 2>/dev/null || true
+        /md/deps/hostapd/bin/hostapd -B /tmp/hostapd_sync.conf >/dev/null 2>&1 || true
+    fi
+}
+
+desk_on() {
+    local deep=0
+    [ "${1:-}" = "--deep" ] && deep=1
+    echo "[desk-mode] Entering low-power desk mode (deep=$deep)..."
+
+    /usr/bin/mdctl.sh stop "${HEAVY_APPS[@]}" >/dev/null 2>&1 || true
+    killall cam-service.real cam-service traced traced_probes 2>/dev/null || true
+    set_govs_desk
+
+    if [ "$deep" -eq 1 ]; then
+        killall hostapd 2>/dev/null || true
+        ip link set wlan1 down 2>/dev/null || true
+        /blackbox/opt/bin/a350-power off >/dev/null 2>&1 || true
+        echo "deep" > "$STATE_FILE"
+    else
+        echo "standard" > "$STATE_FILE"
+    fi
+
+    sleep 2
+    echo "[desk-mode] Active! (SSH :2222, wlan0, md_sys, md_netmanager remain live.)"
+    desk_status
+}
+
+desk_off() {
+    echo "[desk-mode] Restoring full robot mode..."
+    set_govs_perf
+    rm -f "$STATE_FILE"
+
+    # 1. Wake A350 if powered off (boots in ~6-10s) and ensure md_usbd is running
+    if ! lsusb 2>/dev/null | grep -q "3902:781b"; then
+        /blackbox/opt/bin/a350-power on >/dev/null 2>&1 || true
+        for _ in $(seq 1 15); do
+            lsusb 2>/dev/null | grep -q "3902:781b" && break
+            sleep 1
+        done
+    fi
+    if ! pidof md_usbd >/dev/null 2>&1; then
+        /etc/init.d/S98usb_host start >/dev/null 2>&1 || true
+        sleep 2
+    fi
+
+    # 2. Restore cam-service.real and let ISP settle BEFORE starting md_camera/md_pnl
+    if ! pgrep -x cam-service.real >/dev/null 2>&1; then
+        /etc/init.d/S90cam-service start >/dev/null 2>&1 || true
+        sleep 2
+    fi
+
+    # 3. Start ONLY the stopped heavy apps (do NOT touch md_sys or md_netmanager!)
+    for app in "${HEAVY_APPS[@]}"; do
+        [ -x "/md/bin/${app}" ] || continue
+        /usr/bin/mdctl.sh start "$app" >/dev/null 2>&1 || true
+    done
+
+    sleep 3
+    ensure_wifi
+    echo "[desk-mode] Full robot mode restored!"
+    desk_status
+}
+
+desk_status() {
+    local mode="FULL"
+    [ -f "$STATE_FILE" ] && mode="DESK ($(cat "$STATE_FILE"))"
+    local cpu_gov=$(cat /sys/devices/system/cpu/cpufreq/policy0/scaling_governor 2>/dev/null || echo "?")
+    local cpu_khz=$(cat /sys/devices/system/cpu/cpufreq/policy0/scaling_cur_freq 2>/dev/null || echo 0)
+    local bpu_gov=$(cat /sys/class/devfreq/3a000000.bpu/governor 2>/dev/null || echo "?")
+    local bpu_hz=$(cat /sys/class/devfreq/3a000000.bpu/cur_freq 2>/dev/null || echo 0)
+    local gpu_hz=$(cat /sys/class/devfreq/3c000000.gc8000/cur_freq 2>/dev/null || echo 0)
+    local ddr_hz=$(cat /sys/class/devfreq/soc:ddrc-freq/cur_freq 2>/dev/null || echo 0)
+    local t_cpu=$(( $(cat /sys/class/thermal/thermal_zone1/temp 2>/dev/null || echo 0) / 1000 ))
+    local t_ddr=$(( $(cat /sys/class/thermal/thermal_zone0/temp 2>/dev/null || echo 0) / 1000 ))
+    local fan_duty=$(cat /sys/class/pwm/pwmchip6/pwm2/duty_cycle 2>/dev/null || echo 0)
+    local fan_per=$(cat /sys/class/pwm/pwmchip6/pwm2/period 2>/dev/null || echo 50000)
+    local md_cnt=$(ps aux | grep "/md/bin/" | grep -v grep | wc -l)
+    local a350="OFF"
+    lsusb 2>/dev/null | grep -q "3902:781b" && a350="ON"
+
+    echo "Mode    : $mode | A350=$a350"
+    printf "Clocks  : CPU=%s (%d MHz) | BPU=%s (%d MHz) | GPU=%d MHz | DDR=%d MHz\n" \
+        "$cpu_gov" $((cpu_khz / 1000)) "$bpu_gov" $((bpu_hz / 1000000)) $((gpu_hz / 1000000)) $((ddr_hz / 1000000))
+    printf "Thermals: CPU=%d C | DDR=%d C | Fan PWM=%d/%d | /md procs=%d\n" \
+        "$t_cpu" "$t_ddr" "$fan_duty" "$fan_per" "$md_cnt"
+    echo -n "Battery : "; /blackbox/opt/bin/beni-soc 2>/dev/null || echo "unavailable"
+}
+
+case "${1:-status}" in
+    on)     desk_on "${2:-}" ;;
+    off)    desk_off ;;
+    status) desk_status ;;
+    *) echo "Usage: $0 {on [--deep]|off|status}" >&2; exit 2 ;;
+esac

@@ -43,8 +43,8 @@ class MondoClient:
             "Content-Type": "application/json",
             "Accept": "application/json",
             "X-App-Package": "com.mondorobotics.mondo.app",
-            "X-App-Version": "1.0.85",
-            "X-App-Build-Id": "1000085",
+            "X-App-Version": "1.0.200",
+            "X-App-Build-Id": "1000200",
         })
 
     def _headers(self) -> dict[str, str]:
@@ -127,22 +127,27 @@ class MondoClient:
         product_code: str | None = None,
         device_sn: str | None = None,
         firmware_version: str | None = None,
-        package_type: str | None = None,
+        package_type: int | None = None,
+        platform: str = "android",
+        transition_bundle_schema: int | None = 1,
     ) -> dict[str, Any]:
         body: dict[str, Any] = {
             "board_id": board_id,
             "batch_id": batch_id,
             "mondo_partition_size": mondo_partition_size,
-            "app_build_number": "1000085",
+            "app_build_number": "1000200",
             "os_version": "Android 15",
+            "platform": platform,
         }
+        if transition_bundle_schema is not None:
+            body["transition_bundle_schema"] = transition_bundle_schema
         if product_code:
             body["product_code"] = product_code
         if device_sn:
             body["device_sn"] = device_sn
         if firmware_version:
             body["firmware_version"] = firmware_version
-        if package_type:
+        if package_type is not None:
             body["package_type"] = package_type
         return self._request("POST", "/app/v1/files/package/latest", body)
 
@@ -232,7 +237,14 @@ def main() -> int:
     p_latest.add_argument("--product-code", default=None)
     p_latest.add_argument("--device-sn", default=None)
     p_latest.add_argument("--firmware-version", default=None)
-    p_latest.add_argument("--package-type", default=None)
+    p_latest.add_argument("--package-type", type=int, default=None)
+    p_latest.add_argument("--platform", default="android", help="Client platform (android or ios)")
+    p_latest.add_argument(
+        "--transition-bundle-schema",
+        type=int,
+        default=1,
+        help="Transition bundle schema supported by client (default: 1; pass 0 to omit)",
+    )
 
     p_list = sub.add_parser("list", help="List available firmware packages")
     p_list.add_argument("--board-id", default="")
@@ -249,6 +261,13 @@ def main() -> int:
     p_dl.add_argument("--partition-size", default="1GB")
     p_dl.add_argument("--product-code", default=None)
     p_dl.add_argument("--device-sn", default=None)
+    p_dl.add_argument("--platform", default="android", help="Client platform (android or ios)")
+    p_dl.add_argument(
+        "--transition-bundle-schema",
+        type=int,
+        default=1,
+        help="Transition bundle schema supported by client (default: 1; pass 0 to omit)",
+    )
     p_dl.add_argument("--out", type=pathlib.Path, default=None, help="Output file path")
     p_dl.add_argument("--url-only", action="store_true", help="Print presigned URL JSON without downloading")
 
@@ -277,6 +296,8 @@ def main() -> int:
             device_sn=args.device_sn,
             firmware_version=args.firmware_version,
             package_type=args.package_type,
+            platform=args.platform,
+            transition_bundle_schema=(args.transition_bundle_schema or None),
         )
         print(json.dumps(res, indent=2, ensure_ascii=False))
         return 0
@@ -303,6 +324,8 @@ def main() -> int:
                 mondo_partition_size=args.partition_size,
                 product_code=args.product_code,
                 device_sn=args.device_sn,
+                platform=args.platform,
+                transition_bundle_schema=(args.transition_bundle_schema or None),
             )
             pkg = latest.get("data") or {}
             sub_path = pkg.get("oss_path")
@@ -313,6 +336,16 @@ def main() -> int:
             ver = pkg.get("package_version") or "unknown"
             default_name = pathlib.Path(sub_path).name or f"beni_fw_{ver}.bin"
             print(f"Found latest firmware: version={ver} size={pkg.get('file_size')} sha256={expected_sha256}", file=sys.stderr)
+            if pkg.get("transition_package") and isinstance(pkg.get("transition_bundle"), dict):
+                tb = pkg["transition_bundle"]
+                bs = tb.get("bootstrap") or {}
+                nm = tb.get("normal") or {}
+                print(
+                    f"  Transition bundle (schema={tb.get('schema')}): "
+                    f"bootstrap={bs.get('version')} ({bs.get('size')} B) -> "
+                    f"normal={nm.get('version')} ({nm.get('size')} B)",
+                    file=sys.stderr,
+                )
 
         dl_res = client.get_download_url(sub_path=sub_path, file_type=args.file_type)
         if args.url_only:

@@ -1,0 +1,318 @@
+#!/blackbox/opt/bin/python3
+"""beni-led — Direct 14-pixel SK6812 RGBW eye LED controller for Beni (LZ110).
+
+Hardware map (verified on hardware, looking at Beni from the front):
+  - 14 addressable SK6812 RGBW LEDs on /dev/spidev5.0 (6.4 MHz, owned by md_sys)
+  - Two 2-3-2 hexagonal flower eyes wired in a serpentine reverse-S:
+        Viewer's Left Eye (0..6)        Viewer's Right Eye (7..13)
+             [6]     [5]                     [13]     [12]
+          [2]    [3]    [4]               [9]     [10]    [11]
+             [1]     [0]                     [8]      [7]
+  - Outer clockwise ring: [6, 5, 4, 0, 1, 2] and [13, 12, 11, 7, 8, 9]
+  - Pixel format: uint32 0xRRGGBBWW (R=31..24, G=23..16, B=15..8, warm white W=7..0)
+
+Usage:
+  beni-led solid <color> [duration_s]       Hold a solid color across all 14 LEDs
+  beni-led eyes <left> <right> [duration_s] Center-halo eyes with left/right colors
+  beni-led pulse <color> [duration_s]       Smooth breathing pulse across all 14 LEDs
+  beni-led spin <color> [duration_s]        Clockwise outer-ring loading spinner on both eyes
+  beni-led scan <left> <right> [duration_s] Dual-eye serpentine sweep
+  beni-led csv <path.csv> [loops]           Play a 14-LED CSV animation file directly via ctrl_oneway
+  beni-led effect <play|stop|pause|resume> [path.csv] [loops]  Control md_sys native CSV effect engine (/cmd/led/effect_ctrl)
+  beni-led set <14 hex values>              Set all 14 pixels directly (one shot)
+  beni-led retint <src.csv> <dst.csv> <color>  Re-tint an existing CSV animation to a target RGBW color
+"""
+
+from __future__ import annotations
+
+import argparse
+import math
+import struct
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+PRESETS: dict[str, int] = {
+    "off":        0x00000000,
+    "red":        0xA0000000,
+    "green":      0x00A00000,
+    "blue":       0x0000A000,
+    "cyan":       0x00A0C000,
+    "cool":       0x80F0FF00,
+    "warm":       0x180600D0,
+    "warm-pure":  0x000000C0,
+    "candle":     0x381400B0,
+    "amber":      0xC0500000,
+    "jarvis":     0xD0600020,
+    "purple":     0x8000A000,
+    "magenta":    0xB0008000,
+    "white":      0x404040C0,
+}
+
+SHM_CTRL = Path("/dev/shm/md_bus_v2__cmd_led_ctrl__oneway")
+
+
+def parse_color(val: str) -> int:
+    s = val.strip().lower()
+    if s in PRESETS:
+        return PRESETS[s]
+    s = s.removeprefix("0x").removeprefix("#")
+    if len(s) == 6:
+        s += "00"
+    if len(s) != 8:
+        raise ValueError(f"Invalid color {val!r} (expected preset name or RRGGBB[WW] hex)")
+    return int(s, 16)
+
+
+def scale_color(rgbw: int, scale: float) -> int:
+    s = max(0.0, min(1.0, scale))
+    r = int(round(((rgbw >> 24) & 0xFF) * s))
+    g = int(round(((rgbw >> 16) & 0xFF) * s))
+    b = int(round(((rgbw >> 8) & 0xFF) * s))
+    w = int(round((rgbw & 0xFF) * s))
+    return (r << 24) | (g << 16) | (b << 8) | w
+
+
+class LedBus:
+    def __init__(self) -> None:
+        self.seq = 1
+        if SHM_CTRL.exists():
+            try:
+                raw = SHM_CTRL.read_bytes()
+                self.seq = struct.unpack_from("<Q", raw, 0)[0] + 10
+            except Exception:
+                pass
+        self.proc = subprocess.Popen(
+            [
+                "/md/bin/md_busmon",
+                "topic",
+                "publish",
+                "-t",
+                "/cmd/led/ctrl_oneway",
+                "--stdin-hex",
+                "--on-full",
+                "drop",
+            ],
+            env={"LD_LIBRARY_PATH": "/md/lib:/usr/hobot/lib"},
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+
+    def send(self, leds: list[int]) -> None:
+        assert len(leds) == 14
+        now_ns = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
+        pkt = struct.pack(
+            "<IIIIQQQIIQ14I",
+            0x00010201,
+            0x1B1A,
+            0,
+            72,
+            now_ns,
+            now_ns,
+            now_ns,
+            0,
+            self.seq & 0xFFFFFFFF,
+            now_ns // 1000,
+            *leds,
+        )
+        self.seq += 1
+        assert self.proc.stdin is not None
+        self.proc.stdin.write((pkt.hex() + "\n").encode())
+        self.proc.stdin.flush()
+
+    def close(self) -> None:
+        try:
+            if self.proc.stdin is not None:
+                self.proc.stdin.close()
+            self.proc.wait(timeout=2)
+        except Exception:
+            self.proc.kill()
+
+
+def cmd_retint(src: Path, dst: Path, color: int) -> None:
+    tr = (color >> 24) & 0xFF
+    tg = (color >> 16) & 0xFF
+    tb = (color >> 8) & 0xFF
+    tw = color & 0xFF
+    out_lines: list[str] = []
+    for raw in src.read_text().splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        parts = line.split(",")
+        dur = parts[0]
+        pix = []
+        for h in parts[1:]:
+            r, g, b, w = int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16), int(h[6:8], 16)
+            mx = max(r, g, b, w)
+            if mx == 0:
+                pix.append("00000000")
+            else:
+                t = mx / 255.0
+                pix.append(
+                    f"{int(round(t * tr)):02X}{int(round(t * tg)):02X}"
+                    f"{int(round(t * tb)):02X}{int(round(t * tw)):02X}"
+                )
+        out_lines.append(dur + "," + ",".join(pix))
+    dst.write_text("\n".join(out_lines) + "\n")
+    print(f"Re-tinted {len(out_lines)} frames from {src} -> {dst} (peak={color:08X})")
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Control Beni's 14 SK6812 RGBW eye LEDs.")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p_sol = sub.add_parser("solid", help="Hold a solid color across all 14 LEDs")
+    p_sol.add_argument("color")
+    p_sol.add_argument("duration", nargs="?", type=float, default=3.0)
+
+    p_eyes = sub.add_parser("eyes", help="Center-halo eyes with left/right colors")
+    p_eyes.add_argument("left")
+    p_eyes.add_argument("right", nargs="?", default=None)
+    p_eyes.add_argument("duration", nargs="?", type=float, default=3.0)
+
+    p_pul = sub.add_parser("pulse", help="Smooth breathing pulse")
+    p_pul.add_argument("color")
+    p_pul.add_argument("duration", nargs="?", type=float, default=4.0)
+    p_pul.add_argument("--period", type=float, default=2.0)
+
+    p_spn = sub.add_parser("spin", help="Clockwise outer-ring spinner around both eyes")
+    p_spn.add_argument("color", nargs="?", default="warm")
+    p_spn.add_argument("duration", nargs="?", type=float, default=4.0)
+    p_spn.add_argument("--center", default="off", help="Optional center pixel (3 & 10) color")
+
+    p_scn = sub.add_parser("scan", help="Dual-eye scanner sweep")
+    p_scn.add_argument("left", nargs="?", default="cyan")
+    p_scn.add_argument("right", nargs="?", default="magenta")
+    p_scn.add_argument("duration", nargs="?", type=float, default=4.0)
+
+    p_csv = sub.add_parser("csv", help="Play a 14-LED CSV animation file")
+    p_csv.add_argument("path", type=Path)
+    p_csv.add_argument("loops", nargs="?", type=int, default=1)
+
+    p_set = sub.add_parser("set", help="Set all 14 LEDs directly")
+    p_set.add_argument("pixels", nargs=14)
+
+    p_rt = sub.add_parser("retint", help="Re-tint a stock CSV animation to a new RGBW color")
+    p_rt.add_argument("src", type=Path)
+    p_rt.add_argument("dst", type=Path)
+    p_rt.add_argument("color")
+
+    p_eff = sub.add_parser("effect", help="Control md_sys native CSV effect engine (/cmd/led/effect_ctrl)")
+    p_eff.add_argument("action", choices=("play", "stop", "pause", "resume"))
+    p_eff.add_argument("path", nargs="?", default="/md/etc/led_daily.csv")
+    p_eff.add_argument("loops", nargs="?", type=int, default=0, help="0 = infinite loop")
+
+    args = ap.parse_args()
+    if args.cmd == "retint":
+        cmd_retint(args.src, args.dst, parse_color(args.color))
+        return 0
+
+    if args.cmd == "effect":
+        act_map = {"play": 0, "stop": 1, "pause": 2, "resume": 3}
+        now_ns = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
+        hdr40 = struct.pack("<IIIIQQQ", 0x00010201, 0x1B1A, 0, 136, now_ns, now_ns, now_ns)
+        path_b = (args.path.encode() if args.action == "play" else b"").ljust(128, b"\x00")[:128]
+        pkt = hdr40 + struct.pack("<IBBH", 0, act_map[args.action], args.loops & 0xFF, 0) + path_b
+        proc = subprocess.Popen(
+            ["/md/bin/md_busmon", "topic", "publish", "-t", "/cmd/led/effect_ctrl", "--stdin-hex", "--on-full", "drop"],
+            env={"LD_LIBRARY_PATH": "/md/lib:/usr/hobot/lib"},
+            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        assert proc.stdin is not None
+        proc.stdin.write((pkt.hex() + "\n").encode())
+        proc.stdin.flush()
+        time.sleep(0.15)
+        proc.stdin.close()
+        proc.wait(timeout=2)
+        print(f"Sent /cmd/led/effect_ctrl action={args.action} loops={args.loops} path={args.path if args.action == 'play' else ''}")
+        return 0
+
+    bus = LedBus()
+    try:
+        if args.cmd == "solid":
+            c = parse_color(args.color)
+            t0 = time.monotonic()
+            while time.monotonic() - t0 < args.duration:
+                bus.send([c] * 14)
+                time.sleep(0.05)
+        elif args.cmd == "eyes":
+            cl = parse_color(args.left)
+            cr = parse_color(args.right or args.left)
+            leds = [0] * 14
+            for i in (0, 1, 2, 4, 5, 6):
+                leds[i] = scale_color(cl, 0.16)
+                leds[7 + i] = scale_color(cr, 0.16)
+            leds[3], leds[10] = cl, cr
+            t0 = time.monotonic()
+            while time.monotonic() - t0 < args.duration:
+                bus.send(leds)
+                time.sleep(0.05)
+        elif args.cmd == "spin":
+            c = parse_color(args.color)
+            cc = parse_color(args.center)
+            ring = [6, 5, 4, 0, 1, 2]
+            t0 = time.monotonic()
+            k = 0
+            while time.monotonic() - t0 < args.duration:
+                leds = [0] * 14
+                leds[3] = leds[10] = cc
+                head_i = ring[k % 6]
+                tail1 = ring[(k - 1) % 6]
+                tail2 = ring[(k - 2) % 6]
+                for base in (0, 7):
+                    leds[base + head_i] = c
+                    leds[base + tail1] = scale_color(c, 0.35)
+                    leds[base + tail2] = scale_color(c, 0.10)
+                bus.send(leds)
+                k += 1
+                time.sleep(0.075)
+        elif args.cmd == "pulse":
+            c = parse_color(args.color)
+            t0 = time.monotonic()
+            while True:
+                dt = time.monotonic() - t0
+                if dt >= args.duration:
+                    break
+                lvl = 0.08 + 0.92 * (0.5 - 0.5 * math.cos(2 * math.pi * dt / max(0.2, args.period)))
+                bus.send([scale_color(c, lvl)] * 14)
+                time.sleep(0.04)
+        elif args.cmd == "scan":
+            cl = parse_color(args.left)
+            cr = parse_color(args.right)
+            seq_idx = list(range(7)) + list(range(5, 0, -1))
+            t0 = time.monotonic()
+            k = 0
+            while time.monotonic() - t0 < args.duration:
+                pos = seq_idx[k % len(seq_idx)]
+                leds = [0] * 14
+                leds[pos] = cl
+                leds[7 + pos] = cr
+                bus.send(leds)
+                k += 1
+                time.sleep(0.07)
+        elif args.cmd == "csv":
+            frames: list[tuple[float, list[int]]] = []
+            for raw in args.path.read_text().splitlines():
+                line = raw.strip()
+                if not line:
+                    continue
+                parts = line.split(",")
+                frames.append((max(0.01, int(parts[0]) / 1000.0), [int(h, 16) for h in parts[1:15]]))
+            for _ in range(max(1, args.loops)):
+                for dur, leds in frames:
+                    bus.send(leds)
+                    time.sleep(dur)
+        elif args.cmd == "set":
+            bus.send([parse_color(p) for p in args.pixels])
+    except KeyboardInterrupt:
+        pass
+    finally:
+        bus.close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

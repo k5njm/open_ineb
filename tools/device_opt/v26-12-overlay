@@ -1,0 +1,104 @@
+#!/bin/bash
+# Reversible V26.12.22.61 writable /md overlay manager (zero partition/eFuse changes).
+# Usage: v26-12-overlay {start|stop|status} [--no-net]
+set -u
+
+IMG="/blackbox/overlays/v26_12_custom_md.img"
+VER_FILE="/blackbox/overlays/v26_12_etc_version"
+NO_NET=0
+[ "${2:-}" = "--no-net" ] && NO_NET=1
+
+ensure_net() {
+    [ "$NO_NET" -eq 1 ] && return 0
+    if ! ip -4 addr show wlan0 2>/dev/null | grep -q "inet " && [ -x /blackbox/opt/bin/join-wifi ]; then
+        /blackbox/opt/bin/join-wifi || true
+        sleep 4
+    fi
+    CH=$(iw dev wlan0 info 2>/dev/null | awk '/channel/{print $2; exit}')
+    SRC="/tmp/hostapd.orig.conf"
+    [ -f "$SRC" ] || SRC="/tmp/hostapd.conf"
+    if [ -n "${CH:-}" ] && [ -f "$SRC" ]; then
+        HW_MODE="a"
+        [ "$CH" -le 14 ] 2>/dev/null && HW_MODE="g"
+        killall hostapd 2>/dev/null || true
+        grep -v '^ht_capab=' "$SRC" \
+            | sed -e "s/^channel=.*/channel=${CH}/" -e "s/^hw_mode=.*/hw_mode=${HW_MODE}/" \
+            > /tmp/hostapd_sync.conf
+        chmod 600 /tmp/hostapd_sync.conf
+        ip addr add 192.168.7.1/24 dev wlan1 2>/dev/null || true
+        ip link set wlan1 up 2>/dev/null || true
+        /md/deps/hostapd/bin/hostapd -B /tmp/hostapd_sync.conf >/dev/null 2>&1 || true
+    fi
+}
+
+start_overlay() {
+    [ -f "$IMG" ] || { echo "Missing $IMG" >&2; exit 1; }
+    [ -f "$VER_FILE" ] || { echo "Missing $VER_FILE" >&2; exit 1; }
+    echo "[v26-12-overlay] Stopping /md stack..."
+    /usr/bin/mdctl.sh stop --all >/dev/null 2>&1 || true
+    killall -9 md_usbd 2>/dev/null || true
+    sleep 2
+    rm -f /dev/shm/md_bus_* 2>/dev/null || true
+
+    while mount | grep -q "^/dev/loop.* on /md "; do
+        umount /md || break
+    done
+    if mount | grep -q " on /etc/version "; then
+        umount /etc/version || true
+    fi
+
+    sysctl -w net.core.wmem_max=1048576 net.core.rmem_max=1048576 >/dev/null 2>&1 || true
+    mount --bind "$VER_FILE" /etc/version
+    mount -t ext4 -o loop,rw,relatime "$IMG" /md
+    # Clear cached boot_id so V26.12 md_upgrade refreshes [X5Core] version cleanly
+    rm -f /blackbox/upgrade/.boot_id 2>/dev/null || true
+
+    echo "[v26-12-overlay] Mounted writable $IMG on /md and V26.12 /etc/version"
+    /etc/init.d/S98usb_host start >/dev/null 2>&1 || true
+    sleep 1
+    /usr/bin/mdctl.sh start md_sys >/dev/null 2>&1 || true
+    sleep 1
+    /usr/bin/mdctl.sh start --all >/dev/null 2>&1 || true
+    /usr/bin/mdctl.sh start md_admin md_open >/dev/null 2>&1 || true
+    sleep 3
+    ensure_net
+    echo "[v26-12-overlay] ACTIVE! ($(head -n2 /etc/version | tail -n1))"
+}
+
+stop_overlay() {
+    echo "[v26-12-overlay] Reverting to stock V26.11 /md..."
+    /usr/bin/mdctl.sh stop --all >/dev/null 2>&1 || true
+    killall -9 md_usbd 2>/dev/null || true
+    sleep 2
+    rm -f /dev/shm/md_bus_* 2>/dev/null || true
+    while mount | grep -q "^/dev/loop.* on /md "; do
+        umount /md || break
+    done
+    if mount | grep -q " on /etc/version "; then
+        umount /etc/version || true
+    fi
+    rm -f /blackbox/upgrade/.boot_id 2>/dev/null || true
+    /etc/init.d/S98usb_host start >/dev/null 2>&1 || true
+    /usr/bin/mdctl.sh start --all >/dev/null 2>&1 || true
+    sleep 3
+    ensure_net
+    echo "[v26-12-overlay] REVERTED to stock V26.11 ($(head -n2 /etc/version | tail -n1))"
+}
+
+status_overlay() {
+    echo "=== /md mounts ==="
+    mount | grep -E " on (/md|/etc/version) "
+    echo "=== /etc/version ==="
+    cat /etc/version
+    echo "=== Battery ==="
+    /blackbox/opt/bin/beni-soc || true
+    echo "=== Running /md apps ==="
+    /usr/bin/mdctl.sh status | grep -E "RUNNING" | wc -l | xargs printf "RUNNING count: %s\n"
+}
+
+case "${1:-status}" in
+    start)  start_overlay ;;
+    stop)   stop_overlay ;;
+    status) status_overlay ;;
+    *) echo "Usage: $0 {start|stop|status} [--no-net]" >&2; exit 2 ;;
+esac

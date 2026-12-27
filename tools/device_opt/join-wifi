@@ -1,0 +1,42 @@
+#!/bin/sh
+# Bring wlan0 onto home Wi-Fi STA cleanly using /blackbox/opt/etc/wifi.conf (0600).
+# Example /blackbox/opt/etc/wifi.conf:
+#   WIFI_SSID="YourSSID"
+#   WIFI_PSK="YourPassword"
+#   WIFI_COUNTRY="US"
+set -e
+
+CONF="/blackbox/opt/etc/wifi.conf"
+if [ ! -f "$CONF" ]; then
+    echo "Missing $CONF (set WIFI_SSID and WIFI_PSK)" >&2
+    exit 1
+fi
+# shellcheck source=/dev/null
+. "$CONF"
+
+if [ -z "${WIFI_SSID:-}" ] || [ -z "${WIFI_PSK:-}" ]; then
+    echo "WIFI_SSID and WIFI_PSK must be set in $CONF" >&2
+    exit 1
+fi
+WIFI_COUNTRY="${WIFI_COUNTRY:-US}"
+
+killall hostapd 2>/dev/null || true
+ip link set wlan1 down 2>/dev/null || true
+ip link set wlan0 up
+
+cat > /tmp/wpa_sta.conf <<EOF
+ctrl_interface=/var/run/wpa_supplicant
+update_config=1
+country=${WIFI_COUNTRY}
+network={
+    ssid="${WIFI_SSID}"
+    psk="${WIFI_PSK}"
+    key_mgmt=WPA-PSK
+}
+EOF
+chmod 600 /tmp/wpa_sta.conf
+
+killall wpa_supplicant udhcpc 2>/dev/null || true
+sleep 1
+wpa_supplicant -B -t -i wlan0 -c /tmp/wpa_sta.conf -f /tmp/wpa_sta.log
+udhcpc -i wlan0 -b -q

@@ -78,10 +78,15 @@ def parse_vbmeta(blob: bytes) -> VbmetaInfo:
     if blob[:4] != AVB_MAGIC:
         return VbmetaInfo(status="unparseable", detail=f"bad magic {blob[:4]!r}")
 
+    # AvbVBMetaImageHeader offsets (big-endian):
+    #   12: authentication_data_block_size (u64)
+    #   20: auxiliary_data_block_size (u64)
+    #   96: descriptors_offset (u64, relative to auxiliary block)
+    #  104: descriptors_size (u64)
     auth_size = struct.unpack_from(">Q", blob, 12)[0]
     aux_size = struct.unpack_from(">Q", blob, 20)[0]
-    desc_off = struct.unpack_from(">Q", blob, 72)[0]
-    desc_size = struct.unpack_from(">Q", blob, 80)[0]
+    desc_off = struct.unpack_from(">Q", blob, 96)[0]
+    desc_size = struct.unpack_from(">Q", blob, 104)[0]
 
     aux_start = AVB_VBMETA_HEADER_SIZE + auth_size
     if aux_start + aux_size > len(blob):

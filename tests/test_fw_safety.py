@@ -67,16 +67,29 @@ def _make_vbmeta(partitions: list[tuple[int, str]]) -> bytes:
             body[116:] = name_b
         else:
             raise ValueError(tag)
+        pad = (-len(body)) % 8
+        if pad:
+            body.extend(b"\x00" * pad)
         descs.extend(struct.pack(">QQ", tag, len(body)))
         descs.extend(body)
 
+    # Include non-zero auth block and public_key fields so offsets 72/80 differ
+    # from true AvbVBMetaImageHeader descriptors_offset/size (96/104).
+    auth_block = b"\x00" * 64
+    pubkey_blob = b"\xaa" * 64
+    aux_block = bytes(descs) + pubkey_blob
+
     hdr = bytearray(256)
     hdr[:4] = b"AVB0"
-    struct.pack_into(">Q", hdr, 12, 0)  # auth_size
-    struct.pack_into(">Q", hdr, 20, len(descs))  # aux_size
-    struct.pack_into(">Q", hdr, 72, 0)  # desc_off
-    struct.pack_into(">Q", hdr, 80, len(descs))  # desc_size
-    return bytes(hdr) + bytes(descs)
+    struct.pack_into(">Q", hdr, 12, len(auth_block))  # authentication_data_block_size
+    struct.pack_into(">Q", hdr, 20, len(aux_block))  # auxiliary_data_block_size
+    struct.pack_into(">Q", hdr, 64, len(descs))  # public_key_offset
+    struct.pack_into(">Q", hdr, 72, len(pubkey_blob))  # public_key_size
+    struct.pack_into(">Q", hdr, 80, 0)  # public_key_metadata_offset
+    struct.pack_into(">Q", hdr, 88, 0)  # public_key_metadata_size
+    struct.pack_into(">Q", hdr, 96, 0)  # descriptors_offset
+    struct.pack_into(">Q", hdr, 104, len(descs))  # descriptors_size
+    return bytes(hdr) + auth_block + aux_block
 
 
 def _build_synthetic_ota(

@@ -105,6 +105,5 @@ Once `OtaUpgradeControlRsp.data.task.upload_grant_token` is obtained:
 
 - `tools/ucp_bridge.py` — Pure-Python UCP-over-UDP + `mdZenohOverUcp` loopback TCP bridge
 - `tools/ota_proto.py` — Zero-dependency wire-exact Protobuf encoder/decoder
-- `tools/ota_client.py` — `BeniOtaClient` (UCP + Zenoh + TUS 1.0.0 + Install + Progress)
-- `tools/customize_fw.py` — TUI builder + standalone OTA uploader (`--upload` / `--upload-only`)
+- `tools/ota_client.py` — `BeniOtaClient` library + standalone OTA uploader CLI (UCP + Zenoh + TUS 1.0.0 + Install + Progress)
 - `tests/test_standalone_ota.py` — End-to-end loopback test (`uv run tests/test_standalone_ota.py`)

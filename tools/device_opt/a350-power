@@ -1,0 +1,52 @@
+#!/bin/sh
+# Standalone hardware poweroff / poweron for Beni's A350 camera SoC (0x0301).
+# Matches libmd_peripheral's mdp_a350_control_execute GPIO sequence on board 0x3001:
+#   gpio498 = vsys, gpio362 = power_key, gpio467 = ext_reset, gpio466 = boot_mode
+set -e
+
+exp_out() {
+    local g="$1"
+    [ -d "/sys/class/gpio/gpio${g}" ] || echo "$g" > /sys/class/gpio/export 2>/dev/null || true
+    echo out > "/sys/class/gpio/gpio${g}/direction"
+}
+
+a350_off() {
+    killall -9 md_usbd 2>/dev/null || true
+    exp_out 467
+    exp_out 498
+    echo 1 > /sys/class/gpio/gpio467/value
+    echo 0 > /sys/class/gpio/gpio498/value
+    echo "A350 powered OFF (gpio467=1, gpio498=0)"
+}
+
+a350_on() {
+    exp_out 498
+    exp_out 362
+    exp_out 466
+    exp_out 467
+    echo 1 > /sys/class/gpio/gpio498/value
+    echo 1 > /sys/class/gpio/gpio362/value
+    usleep 100000
+    echo 0 > /sys/class/gpio/gpio362/value
+    usleep 50000
+    echo 0 > /sys/class/gpio/gpio466/value
+    echo 0 > /sys/class/gpio/gpio467/value
+    /etc/init.d/S98usb_host start >/dev/null 2>&1 || true
+    echo "A350 powered ON (vsys=1, pwrkey 100ms pulse, boot_mode=0, reset=0)"
+}
+
+a350_status() {
+    lsusb 2>/dev/null | grep -q "3902:781b" && echo "USB 3902:781b: PRESENT" || echo "USB 3902:781b: ABSENT"
+    ping -c 1 -W 1 192.168.123.2 >/dev/null 2>&1 && echo "Ping 192.168.123.2: UP" || echo "Ping 192.168.123.2: DOWN"
+    for g in 498 362 467 466; do
+        [ -r "/sys/class/gpio/gpio${g}/value" ] && printf "gpio%s=%s " "$g" "$(cat /sys/class/gpio/gpio${g}/value)"
+    done
+    echo ""
+}
+
+case "${1:-status}" in
+    off)    a350_off ;;
+    on)     a350_on ;;
+    status) a350_status ;;
+    *) echo "Usage: $0 {off|on|status}" >&2; exit 2 ;;
+esac

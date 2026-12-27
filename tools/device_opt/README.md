@@ -1,0 +1,52 @@
+# On-Device Utilities (`/blackbox/opt/`)
+
+Hardware-verified, reversible utilities for a [Latchkey](https://github.com/a-bissell/Latchkey)-rooted `V26.11.19.01` Beni (`LZ110`). Everything installs into `/blackbox/opt/` (the persistent RW ext4 partition) with zero changes to `boot`, `system`, `vbmeta`, `mondo`, or Slot B.
+
+## Contents
+
+| File | Install Path on Beni | Purpose |
+| :--- | :--- | :--- |
+| [`beni-soc.c`](beni-soc.c) | `/blackbox/opt/bin/beni-soc` | Zero-dep C battery telemetry reader (`/dev/shm/md_bus_v2__data_pmu_data`), auto-detects both `V26.11` (`hdr=0x180`) and `V26.12` (`hdr=0x2c0`). |
+| [`beni-led`](beni-led) | `/blackbox/opt/bin/beni-led` | Direct 14-pixel SK6812 RGBW eye LED controller (2-3-2 hex flower eyes: `solid`, `eyes`, `pulse`, `spin`, `scan`, `csv`, `retint`, and `md_sys` `/cmd/led/effect_ctrl`). |
+| [`a350-power`](a350-power) | `/blackbox/opt/bin/a350-power` | Standalone A350 camera SoC power control (`off\|on\|status`) via Mondo's exact `libmd_peripheral` GPIO sequence (`gpio498/362/467/466`). |
+| [`desk-mode`](desk-mode) | `/blackbox/opt/bin/desk-mode` | Low-power SSH-accessible standby (`on [--deep]\|off\|status`). Drops heavy `/md` daemons, switches CPU/BPU/GPU/DDR to `powersave`, optionally powers off A350 (`--deep`). |
+| [`join-wifi`](join-wifi) | `/blackbox/opt/bin/join-wifi` | Joins home Wi-Fi STA on `wlan0` using `/blackbox/opt/etc/wifi.conf` (`0600`). |
+| [`usb-net-gadget`](usb-net-gadget) | `/blackbox/opt/bin/usb-net-gadget` | Opt-in USB-C CDC-ECM Ethernet (`10.66.0.1/24` + non-default-route DHCP via `dnsmasq`) on external USB-C (`35300000.usb`). Leaves internal A350 `usb0` untouched. |
+| [`v26-12-overlay`](v26-12-overlay) | `/blackbox/opt/bin/v26-12-overlay` | Reversible writable `/blackbox/overlays/v26_12_custom_md.img` + `/etc/version` manager (`start\|stop\|status [--no-net]`). |
+| [`init.d/runner.sh`](init.d/runner.sh) | `/blackbox/opt/init.d/runner.sh` | Detached boot-hook dispatcher invoked from `hbre_a`. |
+| [`init.d/10-v26-12-overlay.sh`](init.d/10-v26-12-overlay.sh) | `/blackbox/opt/init.d/10-v26-12-overlay.sh` | Opt-in `V26.12` overlay activator (gated by `/blackbox/overlays/enable_v26_12`). Waits for `/run/lz100-mondo-apps-ready` first so stock `dm-verity` and `S99ota_update_check.sh` always pass, with automatic fallback to stock `V26.11`. |
+| [`init.d/20-net-sta-softap.sh`](init.d/20-net-sta-softap.sh) | `/blackbox/opt/init.d/20-net-sta-softap.sh` | Auto-joins home Wi-Fi (`wlan0`) + launches channel-synced SoftAP (`wlan1` `192.168.7.1`) simultaneously, with post-settle guard and automatic fallback to standalone SoftAP when away from home. |
+
+## Quick Install
+
+1. **Compile `beni-soc` for `aarch64` Linux** (glibc `<= 2.35` or static):
+   ```bash
+   # On an aarch64 Linux host (or using aarch64-linux-gnu-gcc -static):
+   gcc -O2 -static -o beni-soc tools/device_opt/beni-soc.c
+   ```
+
+2. **Copy utilities to Beni:**
+   ```bash
+   ssh beni 'mkdir -p /blackbox/opt/bin /blackbox/opt/etc /blackbox/opt/init.d /blackbox/overlays /blackbox/backups'
+   scp beni-soc tools/device_opt/a350-power tools/device_opt/desk-mode \
+       tools/device_opt/join-wifi tools/device_opt/usb-net-gadget \
+       tools/device_opt/v26-12-overlay beni:/blackbox/opt/bin/
+   scp tools/device_opt/init.d/*.sh beni:/blackbox/opt/init.d/
+   ssh beni 'chmod 755 /blackbox/opt/bin/* /blackbox/opt/init.d/*.sh'
+   ```
+
+3. **Create `/blackbox/opt/etc/wifi.conf` (`0600`) for auto-STA:**
+   ```sh
+   WIFI_SSID="YourHomeWiFi"
+   WIFI_PSK="YourWiFiPassword"
+   WIFI_COUNTRY="US"
+   ```
+
+4. **(Optional) Wire the 4-line non-blocking boot hook into `hbre_a`:**
+   Back up Latchkey's `/usr/hobot/bin/cam-service` first, then add these 4 lines right before `exec /usr/hobot/bin/cam-service.real "$@"` (and remount `/usr/hobot` read-only immediately afterward!):
+   ```sh
+   if [ -x /blackbox/opt/init.d/runner.sh ]; then
+     /blackbox/opt/init.d/runner.sh </dev/null >/tmp/opt_init.log 2>&1 &
+   fi
+   ```
+   See [Custom Overlay & App Architecture](../../docs/custom_overlay_architecture.md) for the full slot strategy and recovery guarantees.
