@@ -10,8 +10,9 @@ Community hardware reference compiled from official firmware analysis (`V26.10.2
 | :--- | :--- | :--- |
 | **Primary Compute SoC (`0300`)** | **Horizon / D-Robotics Sunrise X5** | Octa-core ARM Cortex-A55 + 10 TOPS BPU, ARM64 embedded Linux `6.1.83` (same SoC family as the [RDK-X5](https://www.waveshare.com/wiki/RDK-X5)) |
 | **Primary Storage** | eMMC (~32 GB class) | Full A/B OTA layout (`boot`, `system`, `hbre`, `mondo` 1 GB × 2, plus ~17 GB `internal` media partition) |
-| **Secondary / Camera SoC (`0301`)** | **`lz110_a350` (A3)** | Embedded Linux + DSP + LPDDR5; 256 MB / 512 MB SPI-NAND (UBI); flashed over X5 via fastboot bridge |
-| **USB-C Port** | USB Gadget (`0x3a29:0x0010`) | Exposes Mass Storage (MSD), RNDIS Ethernet (`192.168.123.1`), and ADB (`adbd`, gated by `/md/etc/authorized_debug_profile`) |
+| **Secondary / Camera SoC (`0301`)** | **`lz110_a350` (A3)** | Embedded Linux + Vision DSP + LPDDR5; 256 MB / 512 MB SPI-NAND (UBIFS); connected internally to X5 over **USB 3.0 (`35100000.usb3`)** as `usb0` (`192.168.123.1 ↔ .2`) + ADB (`3902:781b`). Power-controlled from X5 via GPIOs `498` (`vsys`), `362` (`power_key`), `467` (`ext_reset`), `466` (`boot_mode`). |
+| **External USB-C Port** | **USB 2.0 HS (`35300000.usb2`)** | 480 Mbps dual-role (`device`/`host`), wired to X5. Stock gadget (`g_usb2`) exposes locked authorized-debug (`2e3c:1000`); rooted units can bind standard Linux ConfigFS gadgets (e.g. CDC-ECM Ethernet via `tools/device_opt/usb-net-gadget`). **USB-C PD charging quirk (`IP2369`):** plugging a USB-C PD charger in while Beni is **powered OFF** negotiates `20 V / ~2.2 A` (~45 W) and **holds 45 W even after powering ON**; plugging in while already ON falls back to `5 V / ~1 A` (~4–5 W). |
+| **4 Head Pogo Pins** | **Switched-Power I2C (`/dev/i2c-0`)** | **Not USB.** Exposed as `payload_bus` (`payload_mcu` `0x66`, e.g. `TreatLauncher` `0x0900`), with `gpio399` (detect), `gpio401` (power enable), and `gpio402` (current limit). |
 
 ---
 
@@ -38,13 +39,13 @@ Community hardware reference compiled from official firmware analysis (`V26.10.2
 
 | Module | Part ID | Bus / Interface | Notes |
 | :--- | :--- | :--- | :--- |
-| **Control Board (CB / PMU)** | `0x0503` | UART `/dev/ttyS6` (`460800`) | Central power & chassis MCU |
+| **PMU (Power Management Unit)** | `0x0500` | UART `/dev/ttyS6` (`460800`) | Onboard power & chassis PMU |
+| **Charging Base UWB (`CB_UWB`)** | `0x0503` | UWB (external dock accessory) | Optional auto-docking charging base UWB module (`charging_base`) |
 | **Left Leg ESCs (Hip / Knee / Wheel)** | `0x0200` / `0x0201` / `0x0202` | UART `/dev/ttyS3` (`3000000`) | 3× ARM Cortex-M motor ESCs |
 | **Right Leg ESCs (Hip / Knee / Wheel)** | `0x0200` / `0x0201` / `0x0202` | UART `/dev/ttyS2` (`3000000`) | 3× ARM Cortex-M motor ESCs |
 | **Gimbal ESC** | `0x023F` | UART `/dev/ttyS4` (`3000000`) | ARM Cortex-M camera tilt/gimbal ESC |
 | **Battery BMS (`NB401`)** | `0x0A00` | UART→I2C `0x16` via `/dev/ttyS6` | STM32 (`0x08000000`), 4S smart battery |
-| **USB-C PD Charger Controller** | `0x0504` | I2C/PMU | **Injoinic IP2369** 4S 45 W USB-C PD controller |
-| **Charging Hub MCU** | `0x0500` | External / Dock | ARM Cortex-M charging hub controller |
+| **USB-C PD Charger Controller** | `0x0504` | I2C/PMU | **Injoinic IP2369** 4S 45 W USB-C PD controller (negotiates 20 V PD cleanly when plugged in while powered off) |
 | **Motion Tracker RC (×4)** | `0x0701..0x0732` | UWB, relayed via Beni's UWB module on UART `/dev/ttyS7` (`921600`) | MKSemi UWB SoC (`07x1`) + small Cortex-M0 helper MCU (`07x2`); see [§4.1](#41-motion-tracker-uwb-link) |
 | **Robot UWB Module** | — | UART `/dev/ttyS7` (`115200` link test) | MKSemi UWB SoC running `/md/etc/uwb_robot.bin`; reset via GPIO `422` |
 | **UWB Treat Launcher** | `0x0900` | UWB (paired accessory) | MKSemi UWB SoC (`UWB Treat Launcher run!`); first shipped in `V26.11.19.01` |
@@ -54,7 +55,7 @@ Community hardware reference compiled from official firmware analysis (`V26.10.2
 
 ## 4. Radios & Connectivity
 
-- **Wi-Fi:** Dual-mode AP (`192.168.7.1`, `dnsmasq`) and Station mode.
+- **Wi-Fi:** Dual-mode AP (`wlan1`, `192.168.7.1`, `dnsmasq`) and Station (`wlan0`) mode. Radio supports **simultaneous STA + SoftAP on the same channel** (`managed <= 1, AP <= 1, #channels <= 1`) using `/md/deps/hostapd/bin/hostapd`. Measured Wi-Fi 6 SSH throughput ~14 MB/s (`573.5 Mbps` PHY).
 - **BLE:** Provisioning & status GATT service (`0000FFF0..FFF3`, `0100FFF0..FFF3`).
 - **UWB:** Ultra-wideband localization paired with the Motion Tracker remote (`uwb_robot.bin`, `md_uwb_loc_config.json`).
 - **Audio:** 6-channel mic array + 1 W 8 Ω MD20N speaker driven by an **Awinic AW88166** smart PA (`i2c-1` `0x35`, ALSA `hw:1,1`), 48 kHz 20 ms Opus intercom pipeline (`md_audio`).

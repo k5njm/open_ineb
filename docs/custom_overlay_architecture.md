@@ -28,15 +28,23 @@ Flashing `V26.12.22.61` (`0300`) directly is a **permanent one-way trap** (`sec_
 - **Shared library ABI:** All **52** `V26.12.22.61` `aarch64` `/md/bin/md_*` binaries have **0 missing shared libraries** against `V26.11.19.01`'s `/lib` + `/usr/lib` + `/usr/hobot/lib` + `V26.12`'s own `/md/{lib,deps,etc}`.
 - **Loop device support:** `/dev/loop0..3` is present in the stock kernel (`overlayfs` is not compiled in).
 
-### Reversible Writable-Image Approach
+### Reversible Writable-Image Approach (Hardware-Verified)
 1. **Why not overwrite `mondo_a` directly?** `V26.11.19.01`'s verified `system_a` enforces `dm-verity` on `/dev/block/by-name/mondo_a` via `/etc/lz100-mondo-verity.conf`; modifying `mondo_a` fails boot and triggers U-Boot rollback to Slot B.
 2. **Instead, build a writable ext4 image on `/blackbox/overlays/`:**
-   - Create a 1.5 GB ext4 image (`/blackbox/overlays/v26_12_custom_md.img`) populated from the decrypted `V26.12.22.61` `mondo.img` (1.0 GB).
+   - Create a 1.5 GB ext4 image (`/blackbox/overlays/v26_12_custom_md.img`) populated from the decrypted `V26.12.22.61` `mondo.img` (1.0 GB), plus a 2-line `/blackbox/overlays/v26_12_etc_version` file matching `V26.12.22.61`'s `/etc/version`.
    - Because it is a **writable ext4 image**, custom models, configs, scripts, or patched binaries can be layered directly inside it on top of `V26.12.22.61`.
-3. **Mount & toggle safely:**
-   - Let stock `V26.11.19.01` boot and pass `dm-verity` normally.
-   - Gate activation behind an explicit flag file (e.g., `/blackbox/overlays/enable_v26_12`). When enabled, loop-mount `v26_12_custom_md.img` over `/md` (`mount -o loop /blackbox/overlays/v26_12_custom_md.img /md`) and launch/restart the `/md` stack.
-   - **Instant recovery:** Because `Latchkey` SSH (`:2222`) runs from `hbre` independently of `/md`, deleting the toggle file and rebooting always restores pure rooted `V26.11.19.01`.
+3. **Critical Boot-Order & AVB Verification Detail (`S90` → `S99` → Overlay → Wi-Fi):**
+   - `S99ota_update_check.sh` runs `/usr/sbin/lz100-mondo-check`, which verifies that `/md` has **exactly one** mount entry from `/dev/dm-1` mounted `ro` before confirming the slot once `/run/lz100-mondo-apps-ready` appears.
+   - Therefore, the detached boot hook launched from `hbre_a` (`/usr/hobot/bin/cam-service`, see [`tools/device_opt/init.d/`](../tools/device_opt/init.d/)) **must wait for `/run/lz100-mondo-apps-ready` first**, then run in strict order:
+     1. **`10-v26-12-overlay.sh`** *(opt-in via `/blackbox/overlays/enable_v26_12`)*: Stops the `V26.11` `/md` stack, bind-mounts `/blackbox/overlays/v26_12_etc_version` over `/etc/version`, loop-mounts `/blackbox/overlays/v26_12_custom_md.img` (`rw`) over `/md`, removes the cached `/blackbox/upgrade/.boot_id` (so `V26.12` `md_upgrade` refreshes `[X5Core] = 26.12.22.61` instead of reporting `V 00.00.00.00` in the companion app), starts all 25 `V26.12` daemons (including `md_admin` & `md_open`), and verifies health — automatically reverting to stock rooted `V26.11` if any check fails.
+     2. **`20-net-sta-softap.sh`**: Runs *after* the final `md_sys` finishes Wi-Fi init (otherwise `md_sys` startup resets `wlan0`), joins home Wi-Fi STA on `wlan0`, and brings up channel-synced SoftAP (`192.168.7.1`) on `wlan1` using `/md/deps/hostapd/bin/hostapd` (stripping `ht_capab=` so HT40- channels like 40/48/153/161 never fail `hostapd`). Includes a 12s post-settle guard and automatic fallback to standalone SoftAP if away from home Wi-Fi.
+   - **Instant recovery:** Because `Latchkey` SSH (`:2222`) runs from `hbre` independently of `/md`, removing `/blackbox/overlays/enable_v26_12` and rebooting always restores pure rooted `V26.11.19.01`.
+
+### Simultaneous STA + SoftAP & Power Management Utilities
+- **Simultaneous Wi-Fi STA + SoftAP:** Beni's Wi-Fi radio supports `managed <= 1, AP <= 1, #channels <= 1`. Syncing `wlan1`'s `hostapd` channel to `wlan0`'s STA channel allows LAN SSH/Web UI **and** the stock companion app over `192.168.7.1` at the same time (stock `/usr/sbin/hostapd` rejects WPA3-SAE/802.11ax — use `/md/deps/hostapd/bin/hostapd`).
+- **Low-Power Desk Mode (`tools/device_opt/desk-mode` & `a350-power`):** Suspends heavy perception/RL daemons, switches CPU/BPU/GPU/DDR governors to `powersave` (CPU `1800 → 300 MHz`, DDR `4266 → 266 MHz`), and optionally powers off the A350 camera SoC (`--deep`) via `gpio498/362/467/466` while keeping SSH (`:2222`), `wlan0`, and `md_sys` live.
+- **Tethered USB-C Ethernet (`tools/device_opt/usb-net-gadget`):** Opt-in CDC-ECM gadget (`10.66.0.1/24` + non-default-route `dnsmasq` DHCP) on external USB-C (`35300000.usb`) for field debugging without touching internal A350 `usb0`.
+- **PMU SHM Ring (`tools/device_opt/beni-soc.c`):** `V26.12` changed `/dev/shm/md_bus_v2__*` ring headers from `0x180` (`V26.11`) to `fmt=6, hdr=0x2c0` (stored as u32 at offset `0x38`); `beni-soc` auto-detects both.
 
 ### Non-`/md` Differences in `V26.12.22.61` (`system.img` & `hbre.img`)
 Offline diffing of `V26.11.19.01` vs decrypted `V26.12.22.61` shows that almost all changes in `system.img` are SELinux/auditd/SSH lockdown (`S66selinux-relabel`, `S67auditd`, `S98selinux-finalize`, `S66sshd`, `70-lz100-selinux.rules`) that we intentionally exclude. The only non-security items outside `/md` are:
@@ -55,26 +63,23 @@ Offline diffing of `V26.11.19.01` vs decrypted `V26.12.22.61` shows that almost 
 
 The non-X5 modules in `V26.12.22.61` fall into **two very different categories**:
 
-### Category A: Bare-Metal MCU Blobs (Low Risk, Reversible)
-- **`0200`–`023F`** (ESCs, 34 KB each: `V26.09.12.77` → `V26.12.07.01`)
-- **`0503`** (Control Board `CB_UWB`, 150 KB: `V26.11.09.49` → `V26.12.16.57`)
-- **`0701`/`0711`/`0721`/`0731`** (Motion Tracker UWB, 151 KB: `V26.10.19.52` → `V26.12.11.75`)
-- **`0900`** (Treat Launcher, 148 KB: `V26.11.18.68` → `V26.12.16.57`)
+### Category A: Bare-Metal MCU Blobs (Low Risk, Reversible, Hardware-Verified)
+- **`0200`–`023F`** (all 7 ESCs, 34 KB each: `V26.09.12.77` → `V26.12.07.01`) — **hardware-verified live flash**
+- **`0702`** (Handheld Controller `RC_MCU`, 15.8 KB: `V26.09.18.52` → `V26.10.19.52`) + **`0701`** (Handheld Controller `RC_UWB`, 151 KB: `V26.09.18.52` → `V26.12.11.75`) — **hardware-verified live wireless flash over UWB**
+- **`0503`** (Charging Base `CB_UWB`, 150 KB: `V26.11.09.49` → `V26.12.16.57`, only needed if using the optional dock)
+- **`0900`** (Treat Launcher, 148 KB: `V26.11.18.68` → `V26.12.16.57`, only needed if using the optional payload)
 
 **Key properties:**
-- These are plain raw ARM Cortex-M binary blobs (vector table at offset `0x00`). They are **only encrypted in transit** inside `normal.user_ota.zip` (SK3); once decrypted through OP-TEE, they are identical in format to `V26.11` blobs.
-- They do not introduce bootloader locks or anti-rollback traps on X5, and can be downgraded back to `V26.11`'s `.plain.unsign` blobs.
+- Plain raw ARM Cortex-M binary blobs (vector table at offset `0x00`). They are **only encrypted in transit** inside `normal.user_ota.zip` (SK3); once stream-decrypted via OP-TEE (`tools/xkm_stream.c`), they are identical in format to `V26.11` blobs and downgradeable.
+- **Handheld UWB Controller note:** `md_upgrade` flashes `RC_MCU` (`order=1`) then `RC_UWB` (`order=2`) wirelessly through `md_sys`'s onboard UWB bridge while the controller is powered on in range. Note that `md_upgrade` also attempts unpaired slot `rc1` (`0711`/`0712`), so the outer task may report `PERIPHERAL_STEP_FAILED` at the very end even though `rc0` (`0702` + `0701`) completed with `error=0` and full confirmed byte counts — verify live versions in `/private/version.toml`.
 
-### Category B: `0301` A350 Vision SoC (278 MB — Audit Before Flashing!)
-- **`0301`** (`V26.10.27.92` → `V26.12.22.54`) is **not** an MCU blob — it is a **full second embedded Linux SoC** (`preboot_sign.itb`, `spl_im_signed_nand.img.pro.enc`, `u-boot.bin`, `boot.itb`, `dsp_idram_sram_fw_0.bin`, `system.ubi`, `rootfs.ubi`, `md.ubi`), flashed from X5 over internal USB/ADB.
-- **Rule:** Always stream-decrypt `0301` and inspect its UBI/boot images offline *before* flashing to verify it does not lock down internal ADB or bump A350 anti-rollback.
+### Category B: `0301` A350 Vision SoC (278 MB — Audited Clean & Hardware-Verified)
+- **`0301`** (`V26.10.27.92` → `V26.12.22.54`) is a **full second embedded Linux SoC** (`preboot_sign.itb`, `spl_im_signed_nand.img.pro.enc`, `u-boot.bin`, `boot.itb`, `dsp_idram_sram_fw_0.bin`, `system.ubi`, `rootfs.ubi`, `md.ubi`), flashed from X5 over internal USB/fastboot.
+- **Offline `V26.12.22.54` Audit Verdict (Green Light):** All 3 SPL images, `uboot_env.img`, `lpddr5_fw.bin`, `spinand-profile.conf`, and `flashall_spinand_over_x5.sh` are byte-for-byte identical to `V26.11`; `u-boot.bin` / `preboot_sign.itb` add zero new security/rollback strings (only 3 SPI-NAND bad-block fixes); `SECURITY_CONTRACT_VERSION=1` is unchanged and 100% downgradeable back to `V26.11`. **Hardware-verified live flash** (`26.10.27.92` → `26.12.22.54`) with X5 eFuses untouched (`0 / 0`).
 
 ### How to Install Selected Peripheral Updates (No Custom Flasher Needed)
-- You do **not** need to build a custom UART/I2C/ADB DFU flasher.
-- Stock `V26.11.19.01`'s `md_upgrade` already ships flashers for every peripheral (`ESC`, `CB_UWB`, `Motion Tracker`, `Treat Launcher`, `A350`) and still accepts unsigned `.plain.unsign` ZIPs.
-- To update specific peripherals without touching X5 (`0300`):
-  1. Test `V26.12` `/md` against stock `V26.11` peripherals first (avoid unnecessary flashes).
-  2. If a peripheral update is needed, decrypt only those blobs from `normal.user_ota.zip`, package them with a minimal `0000` config (**omitting `0300` completely**), and feed the unsigned ZIP to `V26.11`'s `md_upgrade`.
+- Both `V26.11.19.01` and `V26.12.22.61` `md_upgrade` ship with `require_scheme_a_signature = false` and accept unsigned `.plain.unsign` peripheral-only ZIPs.
+- Use [`tools/build_peripheral_ota.py`](../tools/build_peripheral_ota.py) (which **hard-blocks `0300` X5**) to package only the decrypted peripherals you want, then push via `tools/ota_client.py` (or over an SSH-tunneled UCP `:9007` + HTTPS `:8085` relay if your laptop firewall drops LAN UDP replies).
 
 ---
 

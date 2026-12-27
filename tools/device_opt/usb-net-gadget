@@ -1,0 +1,98 @@
+#!/bin/sh
+# Plug-and-play USB-C CDC-ECM Ethernet gadget on Beni's external USB-C (35300000.usb).
+# Assigns 10.66.0.1/24 to Beni and extends dnsmasq with DHCP (10.66.0.10-50, no default route).
+# Never modifies usb0 (internal X5<->A350 link) or wlan0 (home Wi-Fi STA).
+set -e
+
+UDC="35300000.usb"
+G="/sys/kernel/config/usb_gadget/g_eth"
+STOCK_G="/sys/kernel/config/usb_gadget/g_usb2"
+CONF="/tmp/dnsmasq_usb_net.conf"
+IP_CIDR="10.66.0.1/24"
+
+start_gadget() {
+    if [ -w /sys/class/usb_role/35300000.usb-role-switch/role ]; then
+        echo device > /sys/class/usb_role/35300000.usb-role-switch/role 2>/dev/null || true
+    fi
+
+    if [ -f "$STOCK_G/UDC" ] && [ -n "$(cat "$STOCK_G/UDC" 2>/dev/null)" ]; then
+        echo "" > "$STOCK_G/UDC"
+    fi
+
+    if [ ! -d "$G" ]; then
+        mkdir -p "$G"
+        echo 0x1d6b > "$G/idVendor"
+        echo 0x0104 > "$G/idProduct"
+        echo 0x0100 > "$G/bcdDevice"
+        echo 0x0200 > "$G/bcdUSB"
+        mkdir -p "$G/strings/0x409"
+        echo "beni-usb-eth"      > "$G/strings/0x409/serialnumber"
+        echo "Mondo Robotics"    > "$G/strings/0x409/manufacturer"
+        echo "Beni USB Ethernet" > "$G/strings/0x409/product"
+        mkdir -p "$G/configs/c.1/strings/0x409"
+        echo "CDC ECM" > "$G/configs/c.1/strings/0x409/configuration"
+        echo 250       > "$G/configs/c.1/MaxPower"
+        mkdir -p "$G/functions/ecm.usb0"
+        echo "02:62:65:6e:69:01" > "$G/functions/ecm.usb0/dev_addr"
+        echo "02:62:65:6e:69:02" > "$G/functions/ecm.usb0/host_addr"
+        ln -sf "$G/functions/ecm.usb0" "$G/configs/c.1/"
+    fi
+
+    if [ "$(cat "$G/UDC" 2>/dev/null)" != "$UDC" ]; then
+        echo "$UDC" > "$G/UDC"
+    fi
+
+    sleep 1
+    IFACE="$(cat "$G/functions/ecm.usb0/ifname" 2>/dev/null || true)"
+    if [ -z "$IFACE" ] || [ "$IFACE" = "usb0" ]; then
+        echo "ERROR: unexpected gadget ifname=\"$IFACE\" (refusing to touch usb0)" >&2
+        exit 1
+    fi
+
+    ip addr flush dev "$IFACE" 2>/dev/null || true
+    ip addr add "$IP_CIDR" dev "$IFACE"
+    ip link set "$IFACE" up
+
+    {
+        cat /md/etc/dnsmasq.conf
+        echo ""
+        echo "dhcp-range=set:${IFACE},10.66.0.10,10.66.0.50,255.255.255.0,12h"
+        echo "dhcp-option=tag:${IFACE},3"
+    } > "$CONF"
+
+    killall dnsmasq 2>/dev/null || true
+    sleep 1
+    /usr/sbin/dnsmasq -C "$CONF"
+
+    echo "USB-C Ethernet UP: iface=$IFACE ip=$IP_CIDR dhcp=10.66.0.10-50 (no default route)"
+}
+
+stop_gadget() {
+    killall dnsmasq 2>/dev/null || true
+    rm -f "$CONF"
+    if [ -f "$G/UDC" ] && [ -n "$(cat "$G/UDC" 2>/dev/null)" ]; then
+        echo "" > "$G/UDC"
+    fi
+    if [ -f "$STOCK_G/UDC" ]; then
+        echo "$UDC" > "$STOCK_G/UDC" || true
+    fi
+    /usr/sbin/dnsmasq -C /md/etc/dnsmasq.conf || true
+    echo "USB-C Ethernet STOPPED (stock g_usb2 + dnsmasq restored)"
+}
+
+status_gadget() {
+    echo "g_eth  UDC: $(cat "$G/UDC" 2>/dev/null || echo none)"
+    echo "g_usb2 UDC: $(cat "$STOCK_G/UDC" 2>/dev/null || echo none)"
+    IFACE="$(cat "$G/functions/ecm.usb0/ifname" 2>/dev/null || true)"
+    if [ -n "$IFACE" ]; then
+        ip -4 addr show dev "$IFACE" 2>/dev/null || true
+    fi
+    ps aux | grep "[d]nsmasq" || true
+}
+
+case "${1:-status}" in
+    start)  start_gadget ;;
+    stop)   stop_gadget ;;
+    status) status_gadget ;;
+    *) echo "Usage: $0 {start|stop|status}" >&2; exit 2 ;;
+esac

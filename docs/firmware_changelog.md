@@ -22,13 +22,13 @@ This changelog is compiled from direct offline inspection of archived retail `lz
 | Part ID | Subsystem | `V26.09.23.03` (`U1`) | `V26.10.28.04` (`U2`) | `V26.11.19.01` (`U2.6`) | `V26.12.22.61` (`U3`) |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | `0300` | **X5 Core SoC** (Linux 6.1.83) | `V26.09.21.12` | `V26.10.27.45` | `V26.10.27.92` | `V26.12.22.61` *(SK3 encrypted; decrypted & audited)* |
-| `0301` | **A3 Vision SoC** (`lz110_a350`) | `V26.09.21.12` | `V26.10.27.45` | `V26.10.27.92` | `V26.12.22.54` *(SK3 encrypted)* |
+| `0301` | **A3 Vision SoC** (`lz110_a350`) | `V26.09.21.12` | `V26.10.27.45` | `V26.10.27.92` | **`V26.12.22.54`** *(SK3 encrypted; decrypted & audited clean — zero new bootloader/rollback locks)* |
 | `0200`–`0202`, `023F` | **ESC** (Motors & Gimbal) | `V26.09.12.77` | `V26.09.12.77` | `V26.09.12.77` | **`V26.12.07.01`** |
-| `0500` | **PMU / Charger Hub** | `V26.09.22.95` | **`V26.10.26.01`** | `V26.10.26.01` | `V26.10.26.01` |
-| `0503` | **Control Board (CB_UWB)** | `V26.09.22.95` | **`V26.10.26.99`** | **`V26.11.09.49`** | **`V26.12.16.57`** |
+| `0500` | **PMU** (Onboard Power MCU) | `V26.09.22.95` | **`V26.10.26.01`** | `V26.10.26.01` | `V26.10.26.01` |
+| `0503` | **Charging Base (`CB_UWB`)** | `V26.09.22.95` | **`V26.10.26.99`** | **`V26.11.09.49`** | **`V26.12.16.57`** |
 | `0504` | **IP2369** (USB-C PD 45 W) | `V26.08.19.01` | `V26.08.19.01` | `V26.08.19.01` | `V26.08.19.01` |
-| `0701` (`0711`/`0721`/`0731`) | **Motion Tracker UWB SoC** | `V26.09.18.52` *(0701 only)* | **`V26.10.19.52`** *(4 slots)* | `V26.10.19.52` *(4 slots)* | **`V26.12.11.75`** *(4 slots)* |
-| `0702` (`0712`/`0722`/`0732`) | **Motion Tracker Button MCU** | `V26.09.18.52` *(0702 only)* | **`V26.10.19.52`** *(4 slots)* | `V26.10.19.52` *(4 slots)* | `V26.10.19.52` *(4 slots)* |
+| `0701` (`0711`/`0721`/`0731`) | **Handheld Controller UWB (`RC_UWB`)** | `V26.09.18.52` *(0701 only)* | **`V26.10.19.52`** *(4 slots)* | `V26.10.19.52` *(4 slots)* | **`V26.12.11.75`** *(4 slots; flashed over UWB)* |
+| `0702` (`0712`/`0722`/`0732`) | **Handheld Controller MCU (`RC_MCU`)** | `V26.09.18.52` *(0702 only)* | **`V26.10.19.52`** *(4 slots)* | `V26.10.19.52` *(4 slots)* | `V26.10.19.52` *(4 slots; flashed over UWB)* |
 | `0800` | **SIM7600G-M11 LTE Dongle** | `V25.12.01.01` | `V25.12.01.01` | `V25.12.01.01` | `V25.12.01.01` |
 | `0900` | **UWB Treat Launcher** | — | — | **`V26.11.18.68`** *(new)* | **`V26.12.16.57`** |
 | `0A00` | **Smart 4S Battery BMS** | `V00.00.00.19` | `V00.00.00.19` | `V00.00.00.19` | `V00.00.00.19` |
@@ -93,5 +93,7 @@ Direct SHA-256 diffing of all neural network models (`.onnx`, `.mnn`, Horizon BP
     - **`hbre` status:** `hbre.img` (`157 MB`, ext4, `/usr/hobot`) is **still excluded from `vbmeta.img`** and still mounted `ext4 defaults,noatime,ro` via `/etc/hb-fstab`, though `miniboot`/`uboot`/`vbmeta` rollback protection + `md_upgrade` SK3 verification mean flashing `V26.12.22.61` still permanently forfeits stock `V26.11` rollback.
     - **Debug / SELinux / OP-TEE hardening:** `mondo.img` sets `/etc/authorized_debug_profile = auth_only_service` (so `S50sshd`/`S66sshd` and `S99md_adb_guard.sh` fail closed without signed OP-TEE debug grants). `system.img` ships `/etc/selinux/lz100-policy-version = lz100-policy-v1` (currently `SELINUX=permissive` in `/etc/selinux/config`, with `S66selinux-relabel` + `S67auditd` + `S98selinux-finalize` gating `S99ota_update_check.sh` finalization). OP-TEE TA `12340001-5b4d-4e58-419c-b1d2e3f4a5b6.ta` grew from `204,400 B` → `208,656 B`.
     - **New `md_open` ("Open Access") service:** Adds `/bin/md_open` + `/etc/md_open_dds_topic_config.json` (`/cmd/open_access/set_enabled`, `/status/open_access`, `/cmd/open_access/credentials_{req,rsp}` storing keys under `/private/md_open/transport-security`), alongside `md_admin`, `md_media_trim`, and `md_peripheral_*` guards.
+    - **Decrypted `0301` (`LZ110_v26.12.22.54_26122211_DB_A3_NAND`) Audit Results:** All 3 SPL binaries, `uboot_env.img`, `lpddr5_fw.bin`, `spinand-profile.conf`, and `flashall_spinand_over_x5.sh` are byte-for-byte identical to `V26.11`; `u-boot.bin` / `preboot_sign.itb` add zero new security/rollback locks (only 3 SPI-NAND bad-block fixes); `SECURITY_CONTRACT_VERSION=1` unchanged. Safe to flash standalone alongside `0200`–`023F` ESCs (`V26.12.07.01`) and `0701`/`0702` handheld controller (`V26.12.11.75` / `V26.10.19.52`) using `tools/build_peripheral_ota.py` with `0300` omitted.
+    - **`md_bus_v2` SHM ring format change:** `V26.12` bumps `/dev/shm/md_bus_v2__*` ring headers from `0x180` (`V26.11`) to `fmt=6, hdr=0x2c0` (offset stored at u32 `0x38`); `/cmd/control/ctrl_cmd` payload remains 144 B.
     - **`md_upgrade_config.LZ110.toml`:** `require_scheme_a_signature` is still `false` in `V26.12.22.61` (though `md_upgrade` enforces `x5_bsp` + SK3 verification on signed bundles).
-  - **Peripheral updates:** First ESC bump since `V26.09` (`0200`–`023F` → `V26.12.07.01`), CB_UWB (`0503`) + Treat Launcher (`0900`) → `V26.12.16.57`, Motion Tracker UWB (`07x1`) → `V26.12.11.75`.
+  - **Peripheral updates:** First ESC bump since `V26.09` (`0200`–`023F` → `V26.12.07.01`), Charging Base `CB_UWB` (`0503`) + Treat Launcher (`0900`) → `V26.12.16.57`, Handheld Controller `RC_UWB` (`07x1`) → `V26.12.11.75` (flashed wirelessly over UWB).
