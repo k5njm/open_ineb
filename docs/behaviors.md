@@ -149,5 +149,5 @@ All custom behaviors live cleanly on the persistent `/blackbox/opt/` partition (
   5. **Safe Live Calibration:** Run `/blackbox/opt/bin/beni-gesture-follow --monitor` to watch live `ego_active` state and pose geometry without triggering movement.
 
 ### 6.5 Desk Mode & Auto Room-Light Eye Dimming
-- **Desk Mode ([`tools/device_opt/desk-mode`](../tools/device_opt/desk-mode)):** Stops heavy vision/locomotion daemons, drops CPU/BPU/GPU/DDR to `powersave`, and optionally powers down the A350 (`--deep`) for cool, quiet bench development over SSH.
+- **Desk Mode ([`tools/device_opt/desk-mode`](../tools/device_opt/desk-mode)):** Checks `/status/scheduler/status` (`locked`) via `beni-wakeup --sit` and smoothly folds Beni into a controlled Sit/Stow pose if standing before stopping heavy vision/locomotion daemons, dropping CPU/BPU/GPU/DDR to `powersave`, and optionally powering down the A350 (`--deep`) for cool, quiet bench development over SSH.
 - **Auto Room-Light Eye Dimming (`beni_studio/eye_lighting.go`, adapted from [saphid/beni-lab](https://github.com/saphid/beni-lab)):** Samples 10–90th percentile trimmed-mean camera luma and smoothly scales eye LED brightness (`0.10..0.95`) for comfortable indoor lighting.

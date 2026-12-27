@@ -63,6 +63,12 @@ desk_on() {
     [ "${1:-}" = "--deep" ] && deep=1
     echo "[desk-mode] Entering low-power desk mode (deep=$deep)..."
 
+    # If Beni is currently standing, smoothly fold into a controlled Sit/Stow pose
+    # BEFORE stopping md_control/md_function_v2 so his legs never drop limp.
+    if [ -x /blackbox/opt/bin/beni-wakeup ]; then
+        /blackbox/opt/bin/beni-wakeup --sit || true
+    fi
+
     /usr/bin/mdctl.sh stop "${HEAVY_APPS[@]}" >/dev/null 2>&1 || true
     killall cam-service.real cam-service traced traced_probes 2>/dev/null || true
     set_govs_desk

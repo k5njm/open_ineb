@@ -124,6 +124,9 @@ def is_daemon_running(name: str) -> bool:
     return False
 
 
+SCHEDULER_SHM = "/dev/shm/md_bus_v2__status_scheduler_status"
+
+
 def read_shm_seq(path: str) -> int:
     try:
         with open(path, "rb") as f:
@@ -133,6 +136,41 @@ def read_shm_seq(path: str) -> int:
     except OSError:
         pass
     return 0
+
+
+def read_scheduler_locked() -> int | None:
+    """Return scheduler_status.locked (0=standing/unlocked, 1=sitting/locked), or None if unavailable."""
+    try:
+        st_size = os.path.getsize(SCHEDULER_SHM)
+        if st_size < 0x180:
+            return None
+        with open(SCHEDULER_SHM, "rb") as f:
+            hdr = f.read(64)
+            if len(hdr) < 64:
+                return None
+            seq = struct.unpack_from("<Q", hdr, 0)[0]
+            if seq == 0:
+                return None
+            cap = struct.unpack_from("<I", hdr, 0x10)[0]
+            slot_size = struct.unpack_from("<I", hdr, 0x14)[0]
+            fmt_ver = struct.unpack_from("<I", hdr, 0x1C)[0]
+            hdr_size = 0x180
+            if fmt_ver >= 6:
+                off = struct.unpack_from("<I", hdr, 0x38)[0]
+                hdr_size = off if (0x180 <= off < st_size) else 0x2C0
+            if cap == 0 or slot_size < 8 or hdr_size + cap * slot_size > st_size:
+                return None
+            idx = (seq - 1) % cap
+            f.seek(hdr_size + idx * slot_size)
+            slot = f.read(slot_size)
+            if len(slot) < 8:
+                return None
+            mlen = struct.unpack_from("<I", slot, 0)[0]
+            if mlen < 48 or 4 + mlen > len(slot):
+                return None
+            return int(slot[4 + 0x2F])
+    except OSError:
+        return None
 
 
 def check_safety(min_soc: int = 15, wait_s: float = 0.0) -> tuple[bool, str]:
@@ -238,6 +276,7 @@ def run_segment(
 def main() -> int:
     ap = argparse.ArgumentParser(description="Choreographed wake-up & morning stretch routine for Beni.")
     ap.add_argument("--stand-only", action="store_true", help="Stand up smoothly without the side-to-side stretch")
+    ap.add_argument("--sit", action="store_true", help="Check if standing and smoothly enter Sit/Stow pose (used by desk-mode)")
     ap.add_argument("--no-audio", action="store_true", help="Run silently without droid voice SFX")
     ap.add_argument("--volume", type=float, default=0.65, help="SFX volume 0.0..1.0 (default 0.65)")
     ap.add_argument("--min-soc", type=int, default=15, help="Minimum battery SOC%% to allow stand-up (default 15)")
@@ -245,6 +284,43 @@ def main() -> int:
     ap.add_argument("--force", action="store_true", help="Bypass minimum SOC safety gate")
     ap.add_argument("--dry-run", action="store_true", help="Check safety gates and exit without moving")
     args = ap.parse_args()
+
+    if args.sit:
+        if not (is_daemon_running("md_control") and is_daemon_running("md_function_v2")):
+            print("[beni-wakeup] Control daemons not running; skipping sit.")
+            return 0
+        locked = read_scheduler_locked()
+        if locked == 1:
+            print("[beni-wakeup] Already sitting/stowed (locked=1); nothing to do.")
+            return 0
+        if args.dry_run:
+            print(f"[beni-wakeup] Dry-run sit: locked={locked} -> would command Sit/Stow.")
+            return 0
+        print(f"[beni-wakeup] Standing detected (locked={locked}) -> commanding controlled Sit/Stow...")
+        sfx = play_sfx_async("settle", volume=clamp(args.volume * 0.85, 0.0, 1.0), enabled=not args.no_audio)
+        pub = RcPublisher()
+        try:
+            # Clean 0 -> 1 lock edge on /cmd/rc/joystick, then hold islock=1 so md_control
+            # finishes folding legs completely into Disabled before returning (~2.6s).
+            run_segment(pub, 0.14, lambda _u: (16.0, 0.0, 0))
+            run_segment(pub, 0.50, lambda _u: (16.0, 0.0, 1))
+            deadline = time.monotonic() + 2.5
+            while time.monotonic() < deadline:
+                pub.send(height_ch5=16.0, roll_rad=0.0, islock=1)
+                if read_scheduler_locked() == 1:
+                    break
+                time.sleep(DT)
+            # Hold 2.4 s after locked=1 so md_control completes full mechanical fold-down
+            run_segment(pub, 2.40, lambda _u: (16.0, 0.0, 1))
+        finally:
+            pub.close()
+            if sfx is not None:
+                try:
+                    sfx.wait(timeout=3)
+                except Exception:
+                    pass
+        print("[beni-wakeup] Controlled Sit/Stow complete.")
+        return 0
 
     ok, reason = check_safety(min_soc=0 if args.force else args.min_soc, wait_s=args.wait)
     if not ok:
