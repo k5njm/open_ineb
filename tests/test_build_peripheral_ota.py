@@ -90,6 +90,52 @@ class TestBuildPeripheralOta(unittest.TestCase):
                 self.assertIn("part = '0701'", cfg)
                 self.assertIn("device_type = 'RC-UWB'", cfg)
 
+    def test_ota_client_detects_peripheral_zip_version(self) -> None:
+        import types
+
+        # Allow importing ota_client._detect_zip_version even in minimal stdlib-only envs
+        added_stubs: list[str] = []
+        for mod_name in ("requests", "zenoh"):
+            if mod_name not in sys.modules:
+                sys.modules[mod_name] = types.ModuleType(mod_name)
+                added_stubs.append(mod_name)
+        try:
+            import ota_client  # noqa: E402
+        finally:
+            for mod_name in added_stubs:
+                sys.modules.pop(mod_name, None)
+
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            f0702 = tdp / "0702.bin"
+            f0702.write_bytes(b"mcu" * 64)
+            out = tdp / "V26.12.22.75_rc.zip"
+            rc = bpo.main(
+                [
+                    "--version",
+                    "26.12.22.75",
+                    "--out",
+                    str(out),
+                    "--date-tag",
+                    "20261222",
+                    "--part",
+                    f"0702={f0702}:26.10.19.52",
+                ]
+            )
+            self.assertEqual(rc, 0)
+            self.assertEqual(ota_client._detect_zip_version(out), "26.12.22.75")
+
+            # Legacy `config` and `.toml` manifests continue to work
+            legacy = tdp / "legacy.zip"
+            with zipfile.ZipFile(legacy, "w") as z:
+                z.writestr("config", '[package]\nversion = "26.10.28.04"\n')
+            self.assertEqual(ota_client._detect_zip_version(legacy), "26.10.28.04")
+
+            toml_zip = tdp / "manifest.zip"
+            with zipfile.ZipFile(toml_zip, "w") as z:
+                z.writestr("package.toml", "[package]\nversion = '26.11.01.02'\n")
+            self.assertEqual(ota_client._detect_zip_version(toml_zip), "26.11.01.02")
+
 
 if __name__ == "__main__":
     unittest.main()
