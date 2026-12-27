@@ -43,7 +43,7 @@ Beni has **no capacitive touch sensors** on his body or head. Instead, `md_contr
 | :--- | :--- | :--- | :--- |
 | **`201`** (`shake`) | `gimbal_interaction_detector` | Head twisted back and forth (gimbal yaw error + torque + direction reversals) | Playful head-shake / dizzy reaction pool (`201/*.mba`) |
 | **`202`** (`turn`) | `gimbal_interaction_detector` | Head gently turned to one side (sustained yaw torque without reversals) | Curious look / turn reaction pool (`202/*.mba`) |
-| **`203`** (`press`) | `press_detector` | Pressing down on Beni's head/body — spike (`delta N`) in leg support force `fr_sum` | `V26.11`: spring-charge / crouch-bounce pool (`203/*.mba`); `V26.12`: holiday / Christmas jingle & dance routines (`1322`–`1327` / `203`) |
+| **`203`** (`press`) | `press_detector` | Pressing down on Beni's head/body — spike (`delta N`) in leg support force `fr_sum` | `V26.11`: 6 spring-charge / crouch-bounce `.mba`s; `V26.12`: adds `X00001121.mba`, `X00001122.mba`, and `X00001321.mba` (holiday / Christmas jingles) |
 | **`204`** (`liftup`) | `off_ground` / `pickup` | Picking Beni up off the ground (`fr_sum_lpf < threshold`) | Dangling / whine reaction (`204/*.mba`) + wheels lock for safety |
 | **`205`** (`push`) | `push_detector` | Nudging/pushing Beni while stationary (`vel_lpf`) | Disabled by default (`push_205_enabled: false` in `pnc_config_p0.json`) |
 | **`206`** (`recover`) | `recover` | Tipping or falling over (IMU pitch/roll threshold) | Self-righting recovery (`206/*.mba`) |
@@ -56,30 +56,33 @@ Beni has **no capacitive touch sensors** on his body or head. Instead, `md_contr
 
 ### A. Single-Hand Gesture Pipeline (~7–10 fps on the gazed person)
 1. **Hand Detector:** `/md/etc/YOLOv11n_hands_v2_1_x5_nv12.bin` (quantized INT8 on BPU, trained on ~642k HaGRID + ±90°-rotated thumb crops) finds left/right hand bounding boxes.
-2. **29-Class Hand Classifier:** `/md/etc/gesture_hmv2b_ds9alhm_B_ds7_max.bin` classifies each 128×128 RGB hand crop into **29 raw single-hand HaGRID/custom classes** (folded by mirror pairs into 26 IDs: `0` bg, `102`–`107`, `110`, `112`–`130`, `1090`, `1091`).
-3. **JSON Whitelist + Sliding-Window Vote:** `/md/etc/md_pose_estimate_config.json` maps allowed raw IDs via `gesture_output_map` and requires consistent frames (`decision_vote_class`, e.g., `9/12` or `12/16`) before publishing `/data/target/gesture` and `/cmd/motion/play_cmd`:
+2. **Hand Classifier (`V26.11` vs. `V26.12`):**
+   - **`V26.11`:** `/md/etc/gesture_hmv2b_ds9alhm_B_ds7_max.bin` classifies each 128×128 RGB hand crop into **29 raw single-hand HaGRID/custom classes** (folded to 26 IDs: `0` bg, `102`–`107`, `110`, `112`–`130`, `1090`, `1091`), filtered via `gesture_output_map` (with `12/16` thumb voting).
+   - **`V26.12`:** Streamlined to `/md/ai_models/md-pose-estimate/lz_gesture_rgb_classifier.business7lmk.bin/model.bin` with **7 focused classes** (`rgb_class_ids: [0, 101, 102, 103, 104, 105, 107]`), direct non-mirrored IDs (`104→104`, `105→105`), and faster **`6/12`** thumb voting (twice as responsive as `V26.11`'s `12/16`).
+3. **JSON Whitelist + Sliding-Window Vote:** `/md/etc/md_pose_estimate_config.json` maps allowed raw IDs via `gesture_output_map` and requires consistent frames (`decision_vote_class`) before publishing `/data/target/gesture` and `/cmd/motion/play_cmd`:
 
-| Output `motion_id` | Raw Class(es) | Hand Gesture | Stock Behavior (`/md/etc/motion_config.json`) |
+| Output `motion_id` | Raw Class(es) (`V26.11` / `V26.12`) | Hand Gesture | Stock Behavior (`/md/etc/motion_config.json`) |
 | :--- | :--- | :--- | :--- |
-| **`101`** (→ **`131`** if >`1.5 m`) | `[1090, 1091, 117]` | **Open Palm / Stop** *(static)* | Close (`≤ 1.5 m`): joyful bounce/dance pool (`101/*.mba`); Far (`> 1.5 m`): routes to `131` and **approaches you** |
+| **`101`** (→ **`131`** if >`1.5 m`) | `[1090, 1091, 117]` / `[101, 1090, 1091, 117]` | **Open Palm / Stop** *(static)* | Close (`≤ 1.5 m`): joyful bounce/dance pool (`V26.12` adds 6 holiday routines `101/X00001322..1327.mba`); Far (`> 1.5 m`): routes to `131` and **approaches you** |
 | **`102`** | `[102]` | **Thumbs Up** | Random pool of 7 celebratory motions (`102/*.mba`), including excited hops/jumps |
 | **`103`** | `[103]` | **OK Sign** | Bow / confirm (`103/*.mba`) |
-| **`104`** | `[105]` *(camera-mirrored)* | **Thumb Left** | Directional left reaction (`104/*.mba`) |
-| **`105`** | `[104]` *(camera-mirrored)* | **Thumb Right** | Directional right reaction (`105/*.mba`) |
-| **`107`** | `[107]` | **Victory / Peace** | Celebratory reaction + **`capture: true`** (triggers photo / 15 s video clip) |
+| **`104`** | `[105]` / `[104]` | **Thumb Left** | Directional left reaction (`104/*.mba`) |
+| **`105`** | `[104]` / `[105]` | **Thumb Right** | Directional right reaction (`105/*.mba`) |
+| **`107`** | `[107]` | **Victory / Peace** | `V26.11`: photo/clip `capture: true`; `V26.12`: **`record: true` (`timed_record_duration_ms: 15000`)** — 15-second timed video recording |
 
-*Note:* Unused raw classes already trained into the 29-class BPU model (such as `110` Fist, `115` Thumbs Down, and `112`–`130`) are simply filtered out by `gesture_output_map` and can be exposed via JSON edit without retraining.
+*Note:* Because `V26.12` narrowed the single-hand classifier from 29 classes down to the 7 active classes above, custom two-handed / full-body gestures like **X-Arms** and **Both Hands Up** use the 30 fps **COCO-17 full-body pose stream** instead — remaining 100% firmware-version independent across both `V26.11` and `V26.12`.
 
 ### B. Full-Body 17-Keypoint COCO Pose (~30 fps)
 `md_pose_estimate` also runs `lz_pose_estimator.person.bin` on the BPU and streams 17-point COCO person skeletons (`nose`, `eyes`, `ears`, `shoulders [5,6]`, `elbows [7,8]`, `wrists [9,10]`, `hips [11,12]`, `knees`, `ankles`) to **`/data/target/person_keypoints`** (`/dev/shm/md_bus_v2__data_target_person__keypoints`). Unlike the 128×128 single-hand crop, full-body pose works cleanly at **2–5+ meters** and enables two-handed / full-body custom gestures like **X-Arms** (see §6.4).
 
 ---
 
-## 4. Stock Audio, Voice & `.mba` Motion Pools
+## 4. Stock Audio, Voice Commands & `.mba` Motion Pools
 
 - **Wake-Word Turn (`[WakeWordTurn]`):** `md_audio` runs a 3-stage wake-word model every 80 ms while in Ego Mode, passing sound direction to `md_function_v2` so Beni turns to face and lock gaze onto the speaker.
+- **Native Voice Commands (`V26.12` `/md/etc/voice_development.json` & `voice_bindings`):** `EN-US` and `ZH-CN` voice packages support 11 built-in commands: `jump`, `flip`, `flip_front`, `flip_back`, `flip_left`, `flip_right`, `come_here`, `follow_me` (`313` → `313/follow_me_start.mba` + `beni_follow_duet_313.wav` + `trail_tracking`), `trail_tracking` (`132`), `parallel_tracking` (`133`), and `stop_tracking` (`134`).
 - **Music Rhythm Dance (`310` — `EGO_AUDIO_RHYTHM_DETECTED`):** When `md_audio` detects steady musical rhythm on `/status/audio/rhythm`, Beni plays beat-synced groove motions (`310/*.mba`).
-- **Gaze Search (`301` / `111`):** Idle look-around (`301/ego_track_search.mba`) and active subject gaze (`111/*.mba`).
+- **Gaze Search, Status Breath & Games:** Idle look-around (`301`), active subject gaze (`111`), `V26.12` recording/tracking/patrol status eye lights (`421`–`424`), and `V26.12` Red-Light/Green-Light ("wooden man") game animations (`505`–`506`).
 - **`.mba` Motion Format (`MBA1`):** Each choreography file under `/md/etc/motions/<id>/*.mba` is a 16-byte `MBA1` header + gzip archive containing body/gimbal keyframes, audio trigger reference, and a 14-pixel RLE-encoded RGBW LED animation track.
 
 ---
@@ -105,7 +108,7 @@ Follow behavior is governed by persisted parameters in `/private/param_center/pa
 | Setting | Parameter Key (`param_center`) | Values & Behavior |
 | :--- | :--- | :--- |
 | **Obstacle Avoidance & Stair Climbing** | `function.nav_level` (`int`) | **`0` = Off:** Base tracking policy only (`Follow` / `Parallel`).<br>**`1` = Obstacle Avoidance ON:** Depth-VAE obstacle policy (`FollowObs` / `ParallelObs`, `follow_history_obstacle_policy`).<br>**`2` = Obstacle Avoidance + Auto Stair Climbing / Auto-Jump ON:** Runs the MoE gate router (`follow_history_moe_gate_policy`) switching dynamically between obstacle avoidance and `follow_history_jump_policy` (`FollowMoe`). |
-| **Speed Limit** | `md_function.manual.max_speed` (`float`) | Default **`1.2 m/s`** (good indoor pace; unlocked outdoor max up to `6.9 m/s`, with `V26.12` per-mode limits in `/md/etc/md_motion_limits.json`). When Obstacle Avoidance is ON, `md_function_v2` automatically clamps/limits effective speed for safe braking. |
+| **Speed Limit** | `md_function.manual.max_speed` (`float`) + `/md/etc/md_motion_limits.json` (`V26.12`) | Default **`1.2 m/s`** (`jump_manual_limits.manual_max_speed_mm_s = 1200`, ideal indoor pace); `V26.12` `tracking_speed_limit.max_speed_mm_s = 6500` (`6.5 m/s` outdoor ceiling). When Obstacle Avoidance is ON, `md_function_v2` automatically clamps effective speed for safe braking. |
 | **Follow Distance** | `follow_distance` (`FollowState`) | Configurable `1.0–5.0 m` (with `action_guard` / depth-degrade fallback if depth frames go stale >`500 ms`). |
 | **Ego Mode Master Switch** | `md_function.camera.ego_enabled` (`bool`) | Enables/disables Ego Mode (`true` by default). |
 
@@ -135,14 +138,15 @@ All custom behaviors live cleanly on the persistent `/blackbox/opt/` partition (
   - **2 taps:** Toggles **Beni Studio** (`:8090` / `:8443`) on/off with audio confirmation
   - **3 taps:** Toggles **Desk Mode** (low-power SSH standby) on/off
 
-### 6.4 Indoor X-Arms → Follow Me (Full-Body Pose Gesture)
+### 6.4 Indoor X-Arms → Follow Me & Both-Hands-Up → Stop (Full-Body Pose)
 - **Tools:** [`tools/device_opt/beni-gesture-follow`](../tools/device_opt/beni-gesture-follow) + [`tools/device_opt/init.d/35-gesture-follow.sh`](../tools/device_opt/init.d/35-gesture-follow.sh)
 - **Opt-in gate:** `/blackbox/opt/etc/enable_gesture_follow`
 - **How it works:**
-  1. **Strict Ego-Mode Safety Gate:** Reads `/dev/shm/md_bus_v2__status_scheduler_status` and only evaluates poses when `current_mode == 1`, `sub_mode == 0`, `locked == 0`, `paused == 0`, and **`ego_active == 1`**. It will **never** fire while driving manually, in Desk Mode, or already actively tracking outdoors at speed.
-  2. **X-Arms Geometry Detector:** Reads 17-point COCO pose from `/dev/shm/md_bus_v2__data_target_person__keypoints` (already running at ~30 fps on the X5 BPU). Checks that shoulders, elbows, and wrists are confident (`c ≥ 0.35`), both forearm segments `(L_elbow→L_wrist)` and `(R_elbow→R_wrist)` intersect in front of the chest, and both wrists cross past each other (`≥ 15%` of shoulder width), held continuously for **`0.65 s`**.
-  3. **Indoor-Safe Follow Handoff:** Before firing, uses `libmd_param_center.so` to ensure **`function.nav_level = 2`** (Obstacle Avoidance + Auto Stair Climbing ON) and caps **`md_function.manual.max_speed ≤ 1.2 m/s`** (clamping down only — never raising a lower limit), plays a happy astromech confirmation chirp, and publishes a 64-byte `/cmd/motion/play_cmd` with **`motion_id = 132`** (Tail/Behind Follow; configurable to `133` Parallel) and the locked person's `tracking_id`.
-  4. **Safe Live Calibration:** Run `/blackbox/opt/bin/beni-gesture-follow --monitor` to watch live `ego_active` state and X-arms detection geometry in real time without triggering movement.
+  1. **Strict Ego-Mode Safety Gate (Start):** Reads `/dev/shm/md_bus_v2__status_scheduler_status` and only evaluates X-arms when `current_mode == 1`, `sub_mode == 0`, `locked == 0`, `paused == 0`, and **`ego_active == 1`**. It will **never** fire while driving manually, in Desk Mode, or already actively tracking outdoors at speed.
+  2. **X-Arms Geometry Detector (Start):** Reads 17-point COCO pose from `/dev/shm/md_bus_v2__data_target_person__keypoints` (~30 fps on the X5 BPU). Checks that shoulders, elbows, and wrists are confident (`c ≥ 0.35`), elbows stay on their natural sides, wrists cross past each other (`≥ 12%` of shoulder width), and forearm segments either intersect or pass within `0.55 × shoulder_width` in front of the chest (handles both diagonal X-arms and stacked folded arms), confirmed over a `0.65 s` sliding window (`≥ 65%` hits).
+  3. **Indoor-Safe Follow Handoff:** Uses `libmd_param_center.so` to ensure **`function.nav_level = 2`** (Obstacle Avoidance + Auto Stair Climbing ON) and clamps **`md_function.manual.max_speed ≤ 1.2 m/s`** (clamp-down only), plays an **`excited`** astromech chirp, flashes a crisp **emerald-green** eye double pulse (`00FF6000`), and publishes a 64-byte `/cmd/motion/play_cmd` with **`motion_id = 132`** (Tail/Behind Follow; configurable to `133` Parallel or `313` `voice_follow_me`).
+  4. **Session-Scoped Hands-Free Stop (`134`):** Only during an indoor follow session started by this daemon (`self_started_follow == True` and `current_mode == 1, sub_mode != 0, ego_active == 0`), raising **both hands overhead** (wrists clearly above head/shoulders and uncrossed) for `0.75 s` flashes an **amber** eye double pulse (`FF800000`), plays a **`settle`** chirp, and sends **`motion_id = 134`** (`follow_stop`, `tracking: false`) to return cleanly to Ego Mode. Outdoor/app/RC follow sessions are never intercepted.
+  5. **Safe Live Calibration:** Run `/blackbox/opt/bin/beni-gesture-follow --monitor` to watch live `ego_active` state and pose geometry without triggering movement.
 
 ### 6.5 Desk Mode & Auto Room-Light Eye Dimming
 - **Desk Mode ([`tools/device_opt/desk-mode`](../tools/device_opt/desk-mode)):** Stops heavy vision/locomotion daemons, drops CPU/BPU/GPU/DDR to `powersave`, and optionally powers down the A350 (`--deep`) for cool, quiet bench development over SSH.

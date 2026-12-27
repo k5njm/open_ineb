@@ -37,9 +37,11 @@ PARAM_DB_PATH = "/private/param_center/param.db"
 
 MOTION_FOLLOW_TAIL = 132      # motion_config.json follow_back (trail_tracking: true)
 MOTION_FOLLOW_PARALLEL = 133  # motion_config.json follow_side (parallel_tracking: true)
+MOTION_FOLLOW_STOP = 134      # V26.12 motion_config.json follow_stop (tracking: false)
 MOTION_FOLLOW_ME_313 = 313    # V26.12 voice_follow_me (follow_me_start.mba + trail_tracking: true)
 
 # COCO-17 keypoint indices
+KP_NOSE = 0
 KP_L_SHOULDER = 5
 KP_R_SHOULDER = 6
 KP_L_ELBOW = 7
@@ -68,6 +70,17 @@ class SchedulerStatus:
             and self.locked == 0
             and self.paused == 0
             and self.ego_active == 1
+        )
+
+    @property
+    def is_camera_follow_active(self) -> bool:
+        """True when Camera mission is actively in a non-Ego tracking/follow sub-mode."""
+        return (
+            self.current_mode == 1
+            and self.sub_mode != 0
+            and self.locked == 0
+            and self.paused == 0
+            and self.ego_active == 0
         )
 
 
@@ -348,6 +361,70 @@ def detect_x_arms(
     )
 
 
+def detect_hands_up(
+    pose: PersonPose,
+    *,
+    min_conf: float = 0.35,
+) -> XArmsResult:
+    """Detect 'Both Hands Raised' overhead stop gesture from COCO-17 upper-body keypoints.
+
+    Designed to be completely disjoint from X-arms (both wrists high above shoulders and
+    uncrossed) so it can safely stop an indoor follow session started by X-arms.
+    """
+    if len(pose.keypoints) < 11:
+        return XArmsResult(False, "too_few_keypoints")
+
+    ls = pose.keypoints[KP_L_SHOULDER]
+    rs = pose.keypoints[KP_R_SHOULDER]
+    le = pose.keypoints[KP_L_ELBOW]
+    re = pose.keypoints[KP_R_ELBOW]
+    lw = pose.keypoints[KP_L_WRIST]
+    rw = pose.keypoints[KP_R_WRIST]
+
+    worst_conf = min(ls[2], rs[2], le[2], re[2], lw[2], rw[2])
+    if worst_conf < min_conf:
+        return XArmsResult(False, "low_conf", min_conf=worst_conf)
+
+    for pt in (ls, rs, le, re, lw, rw):
+        if not (math.isfinite(pt[0]) and math.isfinite(pt[1])):
+            return XArmsResult(False, "nonfinite", min_conf=worst_conf)
+
+    shoulder_dx = ls[0] - rs[0]
+    shoulder_w = abs(shoulder_dx)
+    if shoulder_w < 0.03:
+        return XArmsResult(False, "side_profile_or_too_far", min_conf=worst_conf)
+
+    # Both wrists must be clearly ABOVE their respective shoulders (smaller Y in image coords)
+    # and above their elbows, and NOT crossed past each other.
+    min_raise = 0.35 * shoulder_w
+    if not (lw[1] < ls[1] - min_raise and rw[1] < rs[1] - min_raise):
+        return XArmsResult(False, "wrists_not_raised", min_conf=worst_conf)
+
+    if not (lw[1] < le[1] - 0.10 * shoulder_w and rw[1] < re[1] - 0.10 * shoulder_w):
+        return XArmsResult(False, "forearms_not_up", min_conf=worst_conf)
+
+    # Wrists remain uncrossed (same left-right sign as shoulders) and separated
+    wrist_dx = lw[0] - rw[0]
+    if wrist_dx * shoulder_dx <= 0.0 or abs(wrist_dx) < 0.35 * shoulder_w:
+        return XArmsResult(False, "wrists_too_close_or_crossed", min_conf=worst_conf)
+
+    # If nose is visible, wrists should be near or above head level (above shoulder-to-nose midpoint)
+    nose = pose.keypoints[KP_NOSE]
+    if nose[2] >= min_conf:
+        head_thresh = 0.5 * (nose[1] + 0.5 * (ls[1] + rs[1]))
+        if lw[1] > head_thresh or rw[1] > head_thresh:
+            return XArmsResult(False, "below_head_level", min_conf=worst_conf)
+
+    return XArmsResult(
+        True,
+        "hands_up",
+        cross_x=0.5 * (lw[0] + rw[0]),
+        cross_y=0.5 * (lw[1] + rw[1]),
+        wrist_cross_ratio=abs(wrist_dx) / shoulder_w,
+        min_conf=worst_conf,
+    )
+
+
 def build_motion_play_cmd_packet(
     seq: int,
     motion_id: int,
@@ -523,14 +600,14 @@ def play_confirm_sfx(style: str, volume: float) -> None:
         pass
 
 
-def play_confirm_eye_flash() -> None:
-    """Flash a crisp emerald-green double confirmation pulse on Beni's eyes."""
+def play_confirm_eye_flash(color_hex: str = "00FF6000") -> None:
+    """Flash a crisp confirmation double pulse on Beni's eyes (emerald=start, amber=stop)."""
     led_bin = Path("/blackbox/opt/bin/beni-led")
     if not led_bin.exists():
         return
     try:
         subprocess.Popen(
-            [str(led_bin), "--brightness", "0.9", "pulse", "00FF6000", "0.9", "--period", "0.45"],
+            [str(led_bin), "--brightness", "0.9", "pulse", color_hex, "0.9", "--period", "0.45"],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
@@ -547,16 +624,18 @@ def main() -> int:
         help="Follow mode to trigger (tail=132, parallel=133, follow-me=313; default: tail)",
     )
     ap.add_argument("--hold-s", type=float, default=0.65, help="Window seconds X-arms must be held (default 0.65)")
+    ap.add_argument("--stop-hold-s", type=float, default=0.75, help="Window seconds Both-Hands-Up must be held to stop (default 0.75)")
+    ap.add_argument("--no-stop-gesture", action="store_true", help="Disable hands-free Both-Hands-Up stop gesture (134)")
     ap.add_argument("--cooldown-s", type=float, default=8.0, help="Cooldown seconds after a trigger (default 8.0)")
     ap.add_argument("--min-conf", type=float, default=0.35, help="Minimum keypoint confidence 0..1 (default 0.35)")
     ap.add_argument("--nav-level", type=int, choices=(0, 1, 2), default=2, help="Indoor nav_level (2=OA+Stairs, 1=OA, 0=Off)")
     ap.add_argument("--max-speed", type=float, default=1.2, help="Indoor max_speed clamp in m/s (default 1.2)")
     ap.add_argument("--no-param-guard", action="store_true", help="Do not touch nav_level / max_speed before triggering")
     ap.add_argument("--no-audio", action="store_true", help="Disable astromech confirmation chirp")
-    ap.add_argument("--no-leds", action="store_true", help="Disable emerald eye confirmation pulse")
+    ap.add_argument("--no-leds", action="store_true", help="Disable confirmation eye pulse")
     ap.add_argument("--volume", type=float, default=0.75, help="Confirmation chirp volume 0..1 (default 0.75)")
     ap.add_argument("--poll-hz", type=float, default=15.0, help="SHM polling rate in Hz (default 15)")
-    ap.add_argument("--monitor", action="store_true", help="Dry-run monitor: log live Ego state & X-arms geometry without triggering")
+    ap.add_argument("--monitor", action="store_true", help="Dry-run monitor: log live Ego state & pose geometry without triggering")
     args = ap.parse_args()
 
     mode_map = {
@@ -575,9 +654,18 @@ def main() -> int:
     signal.signal(signal.SIGTERM, _stop)
     signal.signal(signal.SIGINT, _stop)
 
-    # Sliding window of (monotonic_ts, matched_bool) so 1-2 occluded wrist frames don't reset the hold
-    window: deque[tuple[float, bool]] = deque()
-    min_window_samples = max(5, int(round(args.hold_s * args.poll_hz * 0.75)))
+    # Sliding windows of (monotonic_ts, matched_bool) so 1-2 occluded frames don't reset holds
+    start_window: deque[tuple[float, bool]] = deque()
+    stop_window: deque[tuple[float, bool]] = deque()
+    min_start_samples = max(5, int(round(args.hold_s * args.poll_hz * 0.75)))
+    min_stop_samples = max(5, int(round(args.stop_hold_s * args.poll_hz * 0.75)))
+
+    # Tracks whether the CURRENT active follow session was initiated by THIS daemon.
+    # Outdoor/app/RC follow sessions leave this False so stop-gesture never interferes outdoors!
+    self_started_follow = False
+    follow_start_ts = 0.0
+    follow_entered_seen = False
+
     last_kp_seq = 0
     last_kp_time = 0.0
     last_trigger = 0.0
@@ -586,7 +674,8 @@ def main() -> int:
 
     print(
         f"[beni-gesture-follow] started (mode={args.mode}/{motion_id}, hold={args.hold_s:.2f}s, "
-        f"nav_level={args.nav_level}, max_speed<={args.max_speed:.2f}m/s, monitor={args.monitor})",
+        f"stop_gesture={not args.no_stop_gesture}, nav_level={args.nav_level}, "
+        f"max_speed<={args.max_speed:.2f}m/s, monitor={args.monitor})",
         flush=True,
     )
 
@@ -596,8 +685,27 @@ def main() -> int:
         sched_raw = read_latest_shm_payload(SCHEDULER_SHM)
         sched = parse_scheduler_status(*sched_raw) if sched_raw else None
 
-        if sched is None or not sched.is_ego_idle_ready:
-            window.clear()
+        # Maintain self_started_follow lifecycle cleanly:
+        # Once Follow has entered and later exits back to Ego/Lock/other mode, disarm stop gesture.
+        if self_started_follow:
+            if sched is not None and sched.is_camera_follow_active:
+                follow_entered_seen = True
+            elif follow_entered_seen or (now - follow_start_ts > 6.0):
+                self_started_follow = False
+                follow_entered_seen = False
+                stop_window.clear()
+
+        allow_start = sched is not None and sched.is_ego_idle_ready
+        allow_stop = (
+            not args.no_stop_gesture
+            and self_started_follow
+            and sched is not None
+            and sched.is_camera_follow_active
+        )
+
+        if not allow_start and not allow_stop:
+            start_window.clear()
+            stop_window.clear()
             if args.monitor and now - last_monitor_log >= 1.0:
                 st = (
                     f"mode={sched.current_mode} sub={sched.sub_mode} lock={sched.locked} "
@@ -612,7 +720,8 @@ def main() -> int:
 
         kp_raw = read_latest_shm_payload(KEYPOINTS_SHM)
         if kp_raw is None:
-            window.clear()
+            start_window.clear()
+            stop_window.clear()
             time.sleep(dt)
             continue
 
@@ -621,70 +730,112 @@ def main() -> int:
             last_kp_seq = kp_seq
             last_kp_time = now
         elif now - last_kp_time > 0.5:
-            # Stale pose stream (person left frame)
-            window.clear()
+            start_window.clear()
+            stop_window.clear()
             time.sleep(dt)
             continue
 
         pose = parse_person_keypoints(kp_seq, kp_bytes)
         if pose is None or pose.target_type != 0:
-            # target_type == 0 is person (skip pets/non-person targets)
-            window.clear()
+            start_window.clear()
+            stop_window.clear()
             time.sleep(dt)
             continue
 
-        res = detect_x_arms(pose, min_conf=args.min_conf)
-        window.append((now, res.matched))
-        cutoff = now - args.hold_s
-        while window and window[0][0] < cutoff:
-            window.popleft()
+        if allow_start:
+            stop_window.clear()
+            res = detect_x_arms(pose, min_conf=args.min_conf)
+            start_window.append((now, res.matched))
+            cutoff = now - args.hold_s
+            while start_window and start_window[0][0] < cutoff:
+                start_window.popleft()
 
-        hit_count = sum(1 for _, m in window if m)
-        win_span = (window[-1][0] - window[0][0]) if len(window) >= 2 else 0.0
-        win_ratio = hit_count / float(len(window)) if window else 0.0
+            hit_count = sum(1 for _, m in start_window if m)
+            win_span = (start_window[-1][0] - start_window[0][0]) if len(start_window) >= 2 else 0.0
+            win_ratio = hit_count / float(len(start_window)) if start_window else 0.0
 
-        if args.monitor and now - last_monitor_log >= 0.35:
-            print(
-                f"[monitor] EGO_OK tid={pose.tracking_id} match={res.matched} reason={res.reason} "
-                f"cross={res.wrist_cross_ratio:+.2f} conf={res.min_conf:.2f} "
-                f"hits={hit_count}/{len(window)} ({win_ratio:.0%}) span={win_span:.2f}s",
-                flush=True,
-            )
-            last_monitor_log = now
-
-        if (
-            res.matched
-            and len(window) >= min_window_samples
-            and win_span >= args.hold_s * 0.75
-            and win_ratio >= 0.65
-            and (now - last_trigger) >= args.cooldown_s
-        ):
-            last_trigger = now
-            window.clear()
-            if args.monitor:
+            if args.monitor and now - last_monitor_log >= 0.35:
                 print(
-                    f"[monitor] WOULD TRIGGER {args.mode} follow (motion_id={motion_id}, tid={pose.tracking_id})",
+                    f"[monitor] EGO_OK tid={pose.tracking_id} match={res.matched} reason={res.reason} "
+                    f"cross={res.wrist_cross_ratio:+.2f} conf={res.min_conf:.2f} "
+                    f"hits={hit_count}/{len(start_window)} ({win_ratio:.0%}) span={win_span:.2f}s",
                     flush=True,
                 )
-            else:
-                print(
-                    f"[beni-gesture-follow] X-ARMS CONFIRMED (tid={pose.tracking_id}, "
-                    f"cross={res.wrist_cross_ratio:.2f}, hits={hit_count}) -> triggering {args.mode} follow (motion_id={motion_id})",
-                    flush=True,
-                )
-                if not args.no_param_guard:
-                    apply_indoor_follow_params(
-                        nav_level=args.nav_level,
-                        max_speed_mps=args.max_speed,
-                        log_fn=lambda m: print(m, flush=True),
+                last_monitor_log = now
+
+            if (
+                res.matched
+                and len(start_window) >= min_start_samples
+                and win_span >= args.hold_s * 0.75
+                and win_ratio >= 0.65
+                and (now - last_trigger) >= args.cooldown_s
+            ):
+                last_trigger = now
+                start_window.clear()
+                if args.monitor:
+                    print(
+                        f"[monitor] WOULD TRIGGER {args.mode} follow (motion_id={motion_id}, tid={pose.tracking_id})",
+                        flush=True,
                     )
+                else:
+                    print(
+                        f"[beni-gesture-follow] X-ARMS CONFIRMED (tid={pose.tracking_id}, "
+                        f"cross={res.wrist_cross_ratio:.2f}, hits={hit_count}) -> triggering {args.mode} follow (motion_id={motion_id})",
+                        flush=True,
+                    )
+                    if not args.no_param_guard:
+                        apply_indoor_follow_params(
+                            nav_level=args.nav_level,
+                            max_speed_mps=args.max_speed,
+                            log_fn=lambda m: print(m, flush=True),
+                        )
+                    if not args.no_audio:
+                        play_confirm_sfx("excited", args.volume)
+                    if not args.no_leds:
+                        play_confirm_eye_flash("00FF6000")
+                    ok = publish_motion_play_cmd(motion_id=motion_id, target_id=pose.tracking_id, seq=pub_seq)
+                    pub_seq += 1
+                    if ok:
+                        self_started_follow = True
+                        follow_start_ts = now
+                        follow_entered_seen = False
+                    print(f"[beni-gesture-follow] /cmd/motion/play_cmd({motion_id}) published ok={ok}", flush=True)
+
+        elif allow_stop:
+            start_window.clear()
+            res = detect_hands_up(pose, min_conf=args.min_conf)
+            stop_window.append((now, res.matched))
+            cutoff = now - args.stop_hold_s
+            while stop_window and stop_window[0][0] < cutoff:
+                stop_window.popleft()
+
+            hit_count = sum(1 for _, m in stop_window if m)
+            win_span = (stop_window[-1][0] - stop_window[0][0]) if len(stop_window) >= 2 else 0.0
+            win_ratio = hit_count / float(len(stop_window)) if stop_window else 0.0
+
+            if (
+                res.matched
+                and len(stop_window) >= min_stop_samples
+                and win_span >= args.stop_hold_s * 0.75
+                and win_ratio >= 0.65
+                and (now - last_trigger) >= 2.5
+            ):
+                last_trigger = now
+                stop_window.clear()
+                self_started_follow = False
+                follow_entered_seen = False
+                print(
+                    f"[beni-gesture-follow] BOTH-HANDS-UP CONFIRMED (tid={pose.tracking_id}, hits={hit_count}) "
+                    f"-> stopping indoor follow (motion_id={MOTION_FOLLOW_STOP})",
+                    flush=True,
+                )
                 if not args.no_audio:
-                    play_confirm_sfx("excited", args.volume)
+                    play_confirm_sfx("settle", args.volume)
                 if not args.no_leds:
-                    play_confirm_eye_flash()
-                ok = publish_motion_play_cmd(motion_id=motion_id, target_id=pose.tracking_id, seq=pub_seq)
+                    play_confirm_eye_flash("FF800000")
+                ok = publish_motion_play_cmd(motion_id=MOTION_FOLLOW_STOP, target_id=pose.tracking_id, seq=pub_seq)
                 pub_seq += 1
-                print(f"[beni-gesture-follow] /cmd/motion/play_cmd published ok={ok}", flush=True)
+                print(f"[beni-gesture-follow] /cmd/motion/play_cmd({MOTION_FOLLOW_STOP}) published ok={ok}", flush=True)
 
         time.sleep(dt)
 

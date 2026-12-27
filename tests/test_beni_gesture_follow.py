@@ -190,3 +190,49 @@ def test_read_latest_shm_payload_v26_11_and_v26_12():
             tf.flush()
             res = mod.read_latest_shm_payload(tf.name)
             assert res == (seq, payload), (fmt_ver, res)
+
+
+def test_hands_up_stop_gesture():
+    pose = _make_pose(
+        ls=(0.60, 0.42, 0.95),
+        rs=(0.40, 0.42, 0.95),
+        le=(0.66, 0.34, 0.90),
+        re=(0.34, 0.34, 0.90),
+        lw=(0.68, 0.16, 0.90),
+        rw=(0.32, 0.16, 0.90),
+    )
+    res = mod.detect_hands_up(pose)
+    assert res.matched, res
+    assert res.reason == "hands_up"
+    # Must NEVER also match X-arms!
+    assert not mod.detect_x_arms(pose).matched
+
+
+def test_hands_up_rejects_one_hand_or_crossed():
+    # Single raised hand (e.g. waving) must not stop follow
+    one_hand = _make_pose(
+        ls=(0.60, 0.42, 0.95),
+        rs=(0.40, 0.42, 0.95),
+        le=(0.66, 0.34, 0.90),
+        re=(0.36, 0.56, 0.90),
+        lw=(0.68, 0.16, 0.90),
+        rw=(0.37, 0.68, 0.90),
+    )
+    assert not mod.detect_hands_up(one_hand).matched
+
+    # X-arms must never trigger Hands Up
+    xarms = _make_pose()
+    assert not mod.detect_hands_up(xarms).matched
+
+
+def test_camera_follow_active_state():
+    buf = bytearray(96)
+    buf[0x2C] = 1  # Camera
+    buf[0x2D] = 2  # Active Follow sub_mode
+    buf[0x2F] = 0  # unlocked
+    buf[0x30] = 0  # not paused
+    buf[0x4E] = 0  # ego_active=0
+    st = mod.parse_scheduler_status(20, bytes(buf))
+    assert st is not None
+    assert not st.is_ego_idle_ready
+    assert st.is_camera_follow_active
