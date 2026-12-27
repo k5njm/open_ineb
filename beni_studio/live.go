@@ -171,9 +171,11 @@ type LiveEngine struct {
 	syncMs     float64
 	blackboxGB [2]float64 // [used, total]
 	internalGB [2]float64
+	deskMode   string
 	updatedAt  map[string]int64
 	ringsOK    map[string]bool
 	sseClients int32
+	ringGen    int64
 
 	stopCh chan struct{}
 }
@@ -213,6 +215,24 @@ func (e *LiveEngine) Stop() {
 	}
 }
 
+// ResetRings forces all SHM ring readers to close and reopen /dev/shm/md_bus_v2__*
+// on their next poll (e.g. after `desk-mode off` restarts the /md daemon stack).
+func (e *LiveEngine) ResetRings() {
+	atomic.AddInt64(&e.ringGen, 1)
+}
+
+func readDeskModeState() string {
+	b, err := os.ReadFile("/run/beni_desk_mode")
+	if err != nil {
+		return "full"
+	}
+	s := strings.TrimSpace(string(b))
+	if s == "" {
+		return "standard"
+	}
+	return s
+}
+
 func tryOpenRing(path string) *ShmRing {
 	r, err := OpenShmRing(path)
 	if err != nil {
@@ -231,6 +251,7 @@ func (e *LiveEngine) setRingStatus(name string, ok bool) {
 func (e *LiveEngine) runFrontLoop() {
 	const ringPath = "/dev/shm/md_bus_v2__data_image_head__front__encoded"
 	var ring *ShmRing
+	var myGen int64
 	buf := make([]byte, 0, 256*1024)
 
 	for {
@@ -241,6 +262,13 @@ func (e *LiveEngine) runFrontLoop() {
 			}
 			return
 		default:
+		}
+		if g := atomic.LoadInt64(&e.ringGen); g != myGen {
+			if ring != nil {
+				ring.Close()
+				ring = nil
+			}
+			myGen = g
 		}
 
 		if atomic.LoadInt32(&e.front.viewers) == 0 {
@@ -395,6 +423,7 @@ func (e *LiveEngine) runFrontLoop() {
 
 func (e *LiveEngine) runStereoLoop(name, ringPath string, hub *FrameHub) {
 	var ring *ShmRing
+	var myGen int64
 	metaBuf := make([]byte, 0, 1024)
 	pixBuf := make([]byte, 0, 640*480)
 	var jpgBuf bytes.Buffer
@@ -408,6 +437,13 @@ func (e *LiveEngine) runStereoLoop(name, ringPath string, hub *FrameHub) {
 			}
 			return
 		default:
+		}
+		if g := atomic.LoadInt64(&e.ringGen); g != myGen {
+			if ring != nil {
+				ring.Close()
+				ring = nil
+			}
+			myGen = g
 		}
 		if e.mem == nil || atomic.LoadInt32(&hub.viewers) == 0 {
 			time.Sleep(150 * time.Millisecond)
@@ -517,6 +553,7 @@ func RenderDepthJPEG(df *DepthFrame) []byte {
 func (e *LiveEngine) runDepthLoop() {
 	const ringPath = "/dev/shm/md_bus_v2__data_log_vae__depth__data"
 	var ring *ShmRing
+	var myGen int64
 	buf := make([]byte, 0, 16384)
 	interval := time.Second / time.Duration(maxInt(1, e.depthFPS))
 
@@ -528,6 +565,13 @@ func (e *LiveEngine) runDepthLoop() {
 			}
 			return
 		default:
+		}
+		if g := atomic.LoadInt64(&e.ringGen); g != myGen {
+			if ring != nil {
+				ring.Close()
+				ring = nil
+			}
+			myGen = g
 		}
 		if ring == nil {
 			ring = tryOpenRing(ringPath)
@@ -600,12 +644,20 @@ func (e *LiveEngine) runOverlayAndTelemLoop() {
 	tick := time.NewTicker(time.Second / time.Duration(maxInt(1, e.overlayHz)))
 	defer tick.Stop()
 	lastSlow := time.Time{}
+	var myGen int64
 
 	for {
 		select {
 		case <-e.stopCh:
 			return
 		case now := <-tick.C:
+			if g := atomic.LoadInt64(&e.ringGen); g != myGen {
+				for k, r := range rings {
+					r.Close()
+					delete(rings, k)
+				}
+				myGen = g
+			}
 			// Low-power standby: when no SSE clients and no video viewers are connected,
 			// skip high-rate SHM polling (still refresh slow telemetry once per 5s).
 			hasClients := atomic.LoadInt32(&e.sseClients) > 0 ||
@@ -635,6 +687,7 @@ func (e *LiveEngine) runOverlayAndTelemLoop() {
 				e.cpuTempC = readThermalC("/sys/class/thermal/thermal_zone1/temp")
 				e.blackboxGB = readDiskGB("/blackbox")
 				e.internalGB = readDiskGB("/mnt/internal")
+				e.deskMode = readDeskModeState()
 				e.mu.Unlock()
 			}
 
@@ -760,6 +813,7 @@ func (e *LiveEngine) SnapshotState() map[string]any {
 		"sync_ms":     e.syncMs,
 		"blackbox_gb": e.blackboxGB,
 		"internal_gb": e.internalGB,
+		"desk_mode":   e.deskMode,
 		"ages_s":      ages,
 		"cams": map[string]any{
 			"front": e.camMeta(e.front),

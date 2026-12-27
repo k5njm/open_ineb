@@ -176,7 +176,12 @@
     <span>Beni Studio</span>
   </div>
   <div class="pills">
-    <button id="btn-standby" class="btn warn" onclick="toggleStandby()">Standby (Low Power)</button>
+    <select id="sel-desk-mode" class="btn" title="Hardware power mode via /blackbox/opt/bin/desk-mode" onchange="setDeskMode(this.value)">
+      <option value="full">Robot: Full Power</option>
+      <option value="standard">Robot: Desk Mode</option>
+      <option value="deep">Robot: Desk Deep</option>
+    </select>
+    <button id="btn-standby" class="btn warn" onclick="toggleStandby()">Standby UI</button>
     <span class="pill">State <b id="p-state">--</b></span>
     <span class="pill">Bat <b id="p-bat">--</b></span>
     <span class="pill">CPU <b id="p-cpu">--</b></span>
@@ -499,7 +504,7 @@ function toggleStandby() {
     btn.className = 'btn good';
     ban.style.display = 'flex';
   } else {
-    btn.textContent = 'Standby (Low Power)';
+    btn.textContent = 'Standby UI';
     btn.className = 'btn warn';
     ban.style.display = 'none';
     startSSE();
@@ -536,6 +541,7 @@ function startSSE() {
 }
 
 function updateTopBar(s) {
+  if (s.desk_mode && !deskSwitching) syncDeskSelect(s.desk_mode);
   document.getElementById('p-state').textContent = s.control ? s.control.state : '--';
   document.getElementById('p-bat').textContent = s.pmu ? `${s.pmu.battery_v}V · ${s.pmu.battery_pct}% (${s.pmu.battery_ma}mA)` : '--';
   document.getElementById('p-cpu').textContent = s.cpu_temp_c ? s.cpu_temp_c + '°C' : '--';
@@ -1110,9 +1116,59 @@ dz.addEventListener('dragover', e => { e.preventDefault(); dz.classList.add('dra
 dz.addEventListener('dragleave', () => dz.classList.remove('drag'));
 dz.addEventListener('drop', e => { e.preventDefault(); dz.classList.remove('drag'); uploadFiles(e.dataTransfer.files); });
 
+let deskSwitching = false;
+function syncDeskSelect(mode) {
+  const sel = document.getElementById('sel-desk-mode');
+  if (!sel) return;
+  const val = (mode === 'deep' || mode === 'standard') ? mode : 'full';
+  sel.value = val;
+  sel.className = val === 'full' ? 'btn good' : 'btn warn';
+}
+
+async function fetchDeskMode() {
+  try {
+    const r = await fetch('/api/system/desk-mode');
+    if (!r.ok) return;
+    const d = await r.json();
+    const sel = document.getElementById('sel-desk-mode');
+    if (!d.available) { sel.style.display = 'none'; return; }
+    syncDeskSelect(d.mode);
+    if (d.mode !== 'full' && !standbyMode) toggleStandby();
+  } catch (e) {}
+}
+
+async function setDeskMode(mode) {
+  const labels = { full: 'Full Robot Mode (restarts /md + cameras)', standard: 'Desk Mode (stops heavy AI/vision/camera daemons, lowers clocks)', deep: 'Desk Deep Mode (also stops SoftAP + motor rail)' };
+  if (!confirm(`Switch Beni to ${labels[mode] || mode}?`)) {
+    fetchDeskMode();
+    return;
+  }
+  const sel = document.getElementById('sel-desk-mode');
+  deskSwitching = true;
+  sel.disabled = true;
+  try {
+    if (mode !== 'full' && !standbyMode) toggleStandby();
+    const r = await fetch('/api/system/desk-mode', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode })
+    });
+    if (!r.ok) {
+      alert('desk-mode failed: ' + await r.text());
+    } else {
+      const d = await r.json();
+      syncDeskSelect(d.mode);
+      if (d.mode === 'full' && standbyMode) toggleStandby();
+    }
+  } finally {
+    sel.disabled = false;
+    deskSwitching = false;
+  }
+}
+
 // Init
 setStreamsForTab('live');
 startSSE();
+fetchDeskMode();
 </script>
 </body>
 </html>

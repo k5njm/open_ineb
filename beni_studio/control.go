@@ -6,6 +6,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"os"
 	"os/exec"
 	"sync"
 	"time"
@@ -201,4 +202,81 @@ func handleRestartCamera(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, map[string]any{"ok": true, "output": string(out)})
+}
+
+const deskModeBin = "/blackbox/opt/bin/desk-mode"
+
+var deskModeMu sync.Mutex
+
+func handleDeskModeGet(w http.ResponseWriter, r *http.Request) {
+	_, err := os.Stat(deskModeBin)
+	available := err == nil
+	mode := readDeskModeState()
+	statusText := ""
+	if available {
+		if out, err := exec.Command(deskModeBin, "status").CombinedOutput(); err == nil {
+			statusText = string(out)
+		}
+	}
+	writeJSON(w, map[string]any{
+		"available":   available,
+		"mode":        mode,
+		"status_text": statusText,
+	})
+}
+
+func makeDeskModePostHandler(rc *RemoteController, live *LiveEngine) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if _, err := os.Stat(deskModeBin); err != nil {
+			http.Error(w, "desk-mode script not installed at "+deskModeBin, http.StatusNotFound)
+			return
+		}
+		var body struct {
+			Mode string `json:"mode"` // "full"|"off", "standard"|"on", "deep"
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		var args []string
+		switch body.Mode {
+		case "off", "full":
+			args = []string{"off"}
+		case "on", "standard":
+			args = []string{"on"}
+		case "deep":
+			args = []string{"on", "--deep"}
+		default:
+			http.Error(w, "mode must be 'full'/'off', 'standard'/'on', or 'deep'", http.StatusBadRequest)
+			return
+		}
+
+		deskModeMu.Lock()
+		defer deskModeMu.Unlock()
+
+		// Disarm RC cleanly before entering low-power desk mode
+		if args[0] == "on" && rc != nil {
+			rc.mu.Lock()
+			rc.engaged = false
+			rc.curCmd.VelX, rc.curCmd.VelY, rc.curCmd.YawRate = 0, 0, 0
+			rc.stopProcLocked()
+			rc.mu.Unlock()
+		}
+
+		cmd := exec.Command(deskModeBin, args...)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			http.Error(w, string(out)+": "+err.Error(), http.StatusInternalServerError)
+			return
+		}
+
+		if live != nil {
+			live.ResetRings()
+		}
+		writeJSON(w, map[string]any{
+			"ok":     true,
+			"mode":   readDeskModeState(),
+			"output": string(out),
+		})
+	}
 }

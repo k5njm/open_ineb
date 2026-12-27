@@ -202,6 +202,17 @@ func main() {
 		}
 		handleRestartCamera(w, r)
 	})
+	deskPost := makeDeskModePostHandler(rc, live)
+	mux.HandleFunc("/api/system/desk-mode", func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			handleDeskModeGet(w, r)
+		case http.MethodPost:
+			deskPost(w, r)
+		default:
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		}
+	})
 
 	srv := &http.Server{
 		Addr:              *addr,
