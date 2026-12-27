@@ -1,0 +1,958 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Beni 3D Dance &amp; Behavior Simulator</title>
+<style>
+  :root {
+    --bg: #0e1116;
+    --panel: #161b22;
+    --panel2: #1d232c;
+    --border: #2a323e;
+    --text: #e6edf3;
+    --muted: #8b949e;
+    --accent: #f0a848;
+    --green: #3fb950;
+    --red: #f85149;
+    --blue: #58a6ff;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; height: 100%; overflow: hidden;
+    background: var(--bg); color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+    font-size: 13px;
+  }
+  .app {
+    display: grid;
+    grid-template-columns: 1fr 340px;
+    grid-template-rows: 48px 1fr 92px;
+    height: 100vh;
+  }
+  header {
+    grid-column: 1 / -1;
+    display: flex; align-items: center; gap: 12px;
+    padding: 0 16px; background: var(--panel); border-bottom: 1px solid var(--border);
+  }
+  .brand { font-weight: 700; font-size: 15px; letter-spacing: 0.3px; display: flex; align-items: center; gap: 8px; }
+  .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 8px var(--accent); }
+  .tabs { display: flex; gap: 4px; margin-left: 12px; }
+  .tab {
+    background: transparent; color: var(--muted); border: 1px solid transparent;
+    padding: 5px 10px; border-radius: 6px; cursor: pointer; font-weight: 500;
+  }
+  .tab.active { background: var(--panel2); color: var(--text); border-color: var(--border); }
+  .spacer { flex: 1; }
+  select, button, input[type="range"] { font-family: inherit; font-size: 12px; }
+  select, .btn {
+    background: var(--panel2); color: var(--text); border: 1px solid var(--border);
+    padding: 5px 10px; border-radius: 6px; cursor: pointer;
+  }
+  .btn:hover { border-color: var(--accent); }
+  .btn.primary { background: var(--accent); color: #111; border-color: var(--accent); font-weight: 600; }
+  .viewport-wrap {
+    position: relative; overflow: hidden; background: radial-gradient(circle at 50% 35%, #1c2430 0%, #0d1015 80%);
+  }
+  #canvas-container { width: 100%; height: 100%; }
+  .cam-bar {
+    position: absolute; top: 12px; left: 12px; display: flex; gap: 6px; z-index: 5;
+  }
+  .cam-bar .btn { background: rgba(22, 27, 34, 0.82); backdrop-filter: blur(6px); }
+  .hud-badge {
+    position: absolute; top: 12px; right: 12px; z-index: 5;
+    padding: 6px 10px; border-radius: 8px; font-weight: 600; font-size: 12px;
+    background: rgba(22, 27, 34, 0.88); border: 1px solid var(--border);
+    backdrop-filter: blur(6px);
+  }
+  .hud-badge.safe { border-color: var(--green); color: var(--green); }
+  .hud-badge.warn { border-color: var(--red); color: var(--red); }
+  .drop-overlay {
+    position: absolute; inset: 0; background: rgba(240, 168, 72, 0.14);
+    border: 2px dashed var(--accent); display: none; align-items: center; justify-content: center;
+    font-size: 18px; font-weight: 600; z-index: 20; pointer-events: none;
+  }
+  .drop-overlay.show { display: flex; }
+  .sidebar {
+    background: var(--panel); border-left: 1px solid var(--border);
+    overflow-y: auto; padding: 12px; display: flex; flex-direction: column; gap: 12px;
+  }
+  .card {
+    background: var(--panel2); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px;
+  }
+  .card h3 {
+    margin: 0 0 8px 0; font-size: 11px; text-transform: uppercase; letter-spacing: 0.8px; color: var(--muted);
+    display: flex; justify-content: space-between; align-items: center;
+  }
+  .kv { display: flex; justify-content: space-between; margin: 3px 0; font-variant-numeric: tabular-nums; }
+  .kv .k { color: var(--muted); }
+  .kv .v { font-weight: 600; }
+  .eye-panel { display: flex; justify-content: space-around; align-items: center; padding: 4px 0; }
+  .eye-svg { width: 112px; height: 96px; }
+  .spark-canvas { width: 100%; height: 110px; display: block; border-radius: 4px; background: #10141a; }
+  .slider-row { display: grid; grid-template-columns: 88px 1fr 48px; align-items: center; gap: 8px; margin: 5px 0; }
+  .slider-row label { color: var(--muted); font-size: 12px; }
+  .slider-row span { text-align: right; font-variant-numeric: tabular-nums; font-size: 11px; }
+  .transport {
+    grid-column: 1 / -1;
+    background: var(--panel); border-top: 1px solid var(--border);
+    padding: 10px 16px; display: flex; flex-direction: column; gap: 8px; justify-content: center;
+  }
+  .transport-row { display: flex; align-items: center; gap: 10px; }
+  #scrubber { flex: 1; accent-color: var(--accent); cursor: pointer; }
+  .timecode { font-variant-numeric: tabular-nums; min-width: 140px; text-align: right; color: var(--muted); }
+  .small-note { font-size: 11px; color: var(--muted); line-height: 1.4; }
+  .pill {
+    display: inline-block; padding: 2px 6px; border-radius: 99px; font-size: 10px; font-weight: 600;
+    background: #222a36; color: var(--muted);
+  }
+  .preset-row { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 6px; }
+</style>
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+  }
+}
+</script>
+</head>
+<body>
+<div class="app">
+  <header>
+    <div class="brand"><span class="dot"></span> Beni 3D Dance &amp; Behavior Sim</div>
+    <div class="tabs">
+      <button class="tab active" data-mode="mba">MBA Playback</button>
+      <button class="tab" data-mode="manual">Manual Pose</button>
+      <button class="tab" data-mode="sil">SIL Live (/api/live)</button>
+    </div>
+    <div class="spacer"></div>
+    <select id="motion-select" title="Select .mba motion"></select>
+    <label class="btn" title="Load local .mba file">
+      Load .mba <input id="mba-file-input" type="file" accept=".mba" hidden />
+    </label>
+    <label class="btn" title="Load local .wav audio">
+      Load .wav <input id="wav-file-input" type="file" accept=".wav,.mp3,.ogg" hidden />
+    </label>
+  </header>
+
+  <div class="viewport-wrap" id="viewport-wrap">
+    <div id="canvas-container"></div>
+    <div class="cam-bar">
+      <button class="btn" data-cam="hero">3/4 Hero</button>
+      <button class="btn" data-cam="front">Front</button>
+      <button class="btn" data-cam="top">Top Compass</button>
+      <button class="btn" data-cam="side">Side</button>
+      <button class="btn" id="btn-reset-pos">Reset Heading</button>
+    </div>
+    <div class="hud-badge safe" id="safety-badge">COUNTER SAFE</div>
+    <div class="drop-overlay" id="drop-overlay">Drop .mba or .wav file to load</div>
+  </div>
+
+  <aside class="sidebar">
+    <div class="card">
+      <h3>Motion &amp; Safety <span class="pill" id="motion-meta">—</span></h3>
+      <div class="kv"><span class="k">Name</span><span class="v" id="info-name">—</span></div>
+      <div class="kv"><span class="k">Heading (now)</span><span class="v" id="info-heading">0.0°</span></div>
+      <div class="kv"><span class="k">Final Drift (ideal / lag)</span><span class="v" id="info-drift">0.0° / 0.0°</span></div>
+      <div class="kv">
+        <span class="k">Yaw Model</span>
+        <label style="cursor:pointer;"><input type="checkbox" id="chk-yaw-lag" checked /> Realistic Yaw Lag</label>
+      </div>
+      <div id="safety-warnings" class="small-note" style="color:var(--red);margin-top:4px;"></div>
+    </div>
+
+    <div class="card">
+      <h3>14-LED RGBW Eyes <span class="pill">2-3-2 Hex</span></h3>
+      <div class="eye-panel">
+        <svg class="eye-svg" id="eye-left-svg" viewBox="0 0 100 90"></svg>
+        <svg class="eye-svg" id="eye-right-svg" viewBox="0 0 100 90"></svg>
+      </div>
+      <div class="small-note" style="text-align:center;">Viewer perspective — L: 0..6 (3=center) · R: 7..13 (10=center)</div>
+    </div>
+
+    <div class="card" id="card-telemetry">
+      <h3>Live Channels (50 Hz)</h3>
+      <div class="kv"><span class="k">body_yaw_rate (b1)</span><span class="v" id="val-byaw">0.000</span></div>
+      <div class="kv"><span class="k">gimbal_yaw (b2)</span><span class="v" id="val-gyaw">0.000</span></div>
+      <div class="kv"><span class="k">gimbal_pitch (b3)</span><span class="v" id="val-gpitch">0.000</span></div>
+      <div class="kv"><span class="k">roll (b4)</span><span class="v" id="val-roll">0.000</span></div>
+      <div class="kv"><span class="k">height (b5)</span><span class="v" id="val-height">16.00</span></div>
+      <canvas class="spark-canvas" id="spark-canvas" width="300" height="110"></canvas>
+    </div>
+
+    <div class="card" id="card-manual" style="display:none;">
+      <h3>Manual Pose &amp; Eye Test</h3>
+      <div class="slider-row"><label>height</label><input type="range" id="sl-height" min="6" max="31" step="0.5" value="16" /><span id="sv-height">16.0</span></div>
+      <div class="slider-row"><label>roll</label><input type="range" id="sl-roll" min="-0.8" max="0.8" step="0.02" value="0" /><span id="sv-roll">0.00</span></div>
+      <div class="slider-row"><label>gimbal_pitch</label><input type="range" id="sl-gpitch" min="-0.8" max="0.8" step="0.02" value="0" /><span id="sv-gpitch">0.00</span></div>
+      <div class="slider-row"><label>gimbal_yaw</label><input type="range" id="sl-gyaw" min="-0.4" max="0.4" step="0.02" value="0" /><span id="sv-gyaw">0.00</span></div>
+      <div class="slider-row"><label>body_yaw_rate</label><input type="range" id="sl-byaw" min="-0.5" max="0.5" step="0.02" value="0" /><span id="sv-byaw">0.00</span></div>
+      <div class="preset-row">
+        <button class="btn" data-eye="180600D0">Warm</button>
+        <button class="btn" data-eye="00C83000">Green</button>
+        <button class="btn" data-eye="D8140000">Red</button>
+        <button class="btn" data-eye="E0900020">Gold</button>
+        <button class="btn" data-eye="80F0FF00">Cool</button>
+        <button class="btn" id="btn-manual-zero">Zero Pose</button>
+      </div>
+    </div>
+
+    <div class="card" id="card-sil" style="display:none;">
+      <h3>Tier 2 SIL Bridge <span class="pill" id="sil-status">Polling 50Hz</span></h3>
+      <div class="small-note">
+        POST JSON to <code>/api/live</code> at 50 Hz from a Python script or native ARM64 <code>md_bus_v2</code> bridge:
+        <pre style="white-space:pre-wrap;font-size:10px;background:#10141a;padding:6px;border-radius:4px;margin:6px 0;">{"height":22,"roll":0.3,"gimbal_pitch":0.2,
+ "body_yaw_rate":0.0,"leds":["180600D0",...]}</pre>
+      </div>
+    </div>
+  </aside>
+
+  <footer class="transport">
+    <div class="transport-row">
+      <button class="btn primary" id="btn-play">▶ Play</button>
+      <button class="btn" id="btn-restart">⏮ Restart</button>
+      <label style="display:flex;align-items:center;gap:4px;cursor:pointer;">
+        <input type="checkbox" id="chk-loop" /> Loop
+      </label>
+      <select id="speed-select" title="Playback speed">
+        <option value="0.25">0.25×</option>
+        <option value="0.5">0.5×</option>
+        <option value="1" selected>1.0×</option>
+        <option value="1.5">1.5×</option>
+      </select>
+      <input type="range" id="scrubber" min="0" max="100" value="0" step="1" />
+      <div class="timecode" id="timecode">0.00s / 0.00s · f0</div>
+    </div>
+    <div class="transport-row">
+      <audio id="audio-el" preload="auto" style="height:26px;flex:1;opacity:0.85;"></audio>
+      <span class="small-note" id="audio-status">No audio loaded</span>
+    </div>
+  </footer>
+</div>
+
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+
+// ============================================================================
+// 1. SK6812 RGBW Color Helpers & 2-3-2 Hex Eye Geometry
+// ============================================================================
+function rgbwHexToCss(hexStr) {
+  const v = parseInt(hexStr || '00000000', 16) >>> 0;
+  const r = (v >>> 24) & 0xFF;
+  const g = (v >>> 16) & 0xFF;
+  const b = (v >>> 8) & 0xFF;
+  const w = v & 0xFF;
+  // Warm-white W diode (~3200K) blends cleanly with RGB
+  const rr = Math.min(255, Math.round(r + w * 1.00));
+  const gg = Math.min(255, Math.round(g + w * 0.88));
+  const bb = Math.min(255, Math.round(b + w * 0.66));
+  const intensity = Math.max(rr, gg, bb) / 255.0;
+  return { r: rr, g: gg, b: bb, css: `rgb(${rr},${gg},${bb})`, intensity };
+}
+
+// 2-3-2 hex coordinates (normalized local coords for one eye, viewer perspective)
+// Top: [6, 5], Mid: [2, 3, 4], Bot: [1, 0]
+const EYE_LOCAL_2D = [
+  [ 0.50, -0.86], // 0 bottom-right
+  [-0.50, -0.86], // 1 bottom-left
+  [-1.00,  0.00], // 2 mid-left
+  [ 0.00,  0.00], // 3 center pupil
+  [ 1.00,  0.00], // 4 mid-right
+  [ 0.50,  0.86], // 5 top-right
+  [-0.50,  0.86], // 6 top-left
+];
+
+function initEyeSvgs() {
+  for (const [svgId, offset] of [['eye-left-svg', 0], ['eye-right-svg', 7]]) {
+    const svg = document.getElementById(svgId);
+    svg.innerHTML = '';
+    for (let i = 0; i < 7; i++) {
+      const [x, y] = EYE_LOCAL_2D[i];
+      const cx = 50 + x * 28;
+      const cy = 45 - y * 28;
+      const c = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
+      c.setAttribute('cx', cx); c.setAttribute('cy', cy); c.setAttribute('r', i === 3 ? 11 : 9.5);
+      c.setAttribute('fill', '#111'); c.setAttribute('stroke', '#333b48'); c.setAttribute('stroke-width', '1.5');
+      c.id = `svg-led-${offset + i}`;
+      svg.appendChild(c);
+      const t = document.createElementNS('http://www.w3.org/2000/svg', 'text');
+      t.setAttribute('x', cx); t.setAttribute('y', cy + 3.5);
+      t.setAttribute('text-anchor', 'middle'); t.setAttribute('font-size', '9');
+      t.setAttribute('fill', '#777'); t.textContent = String(offset + i);
+      svg.appendChild(t);
+    }
+  }
+}
+initEyeSvgs();
+
+// ============================================================================
+// 2. Three.js Scene, Counter Environment, and Articulated 3D Beni (LZ110)
+// ============================================================================
+const container = document.getElementById('canvas-container');
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(42, container.clientWidth / container.clientHeight, 0.01, 20);
+camera.position.set(0.42, 0.34, 0.56);
+
+const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+renderer.setSize(container.clientWidth, container.clientHeight);
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.15;
+container.appendChild(renderer.domElement);
+
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.enableDamping = true;
+controls.target.set(0, 0.16, 0);
+controls.update();
+
+// Lighting
+scene.add(new THREE.HemisphereLight(0xdbe8ff, 0x202632, 0.85));
+const keyLight = new THREE.DirectionalLight(0xfff4e6, 1.5);
+keyLight.position.set(1.2, 1.8, 1.4);
+keyLight.castShadow = true;
+keyLight.shadow.mapSize.set(1024, 1024);
+keyLight.shadow.camera.near = 0.2;
+keyLight.shadow.camera.far = 5;
+keyLight.shadow.camera.left = -0.8; keyLight.shadow.camera.right = 0.8;
+keyLight.shadow.camera.top = 0.8; keyLight.shadow.camera.bottom = -0.8;
+scene.add(keyLight);
+const rimLight = new THREE.DirectionalLight(0x6ea8fe, 0.65);
+rimLight.position.set(-1.1, 0.9, -1.0);
+scene.add(rimLight);
+
+// Countertop surface (0.8m x 0.8m) + 60cm safety box + heading compass
+const counterGeo = new THREE.BoxGeometry(0.95, 0.03, 0.95);
+const counterMat = new THREE.MeshStandardMaterial({ color: 0x252c36, roughness: 0.72, metalness: 0.08 });
+const counterMesh = new THREE.Mesh(counterGeo, counterMat);
+counterMesh.position.y = -0.015;
+counterMesh.receiveShadow = true;
+scene.add(counterMesh);
+
+const grid = new THREE.GridHelper(0.9, 18, 0x3b4656, 0x2a313c);
+grid.position.y = 0.001;
+scene.add(grid);
+
+// 60cm x 60cm counter-safe perimeter outline
+const safePts = [
+  new THREE.Vector3(-0.30, 0.002, -0.30), new THREE.Vector3( 0.30, 0.002, -0.30),
+  new THREE.Vector3( 0.30, 0.002,  0.30), new THREE.Vector3(-0.30, 0.002,  0.30),
+  new THREE.Vector3(-0.30, 0.002, -0.30),
+];
+scene.add(new THREE.Line(
+  new THREE.BufferGeometry().setFromPoints(safePts),
+  new THREE.LineBasicMaterial({ color: 0x3fb950, transparent: true, opacity: 0.55 })
+));
+
+// Fixed START heading arrow (+Z = facing viewer)
+const startArrow = new THREE.ArrowHelper(new THREE.Vector3(0, 0, 1), new THREE.Vector3(0, 0.003, 0), 0.24, 0x58a6ff, 0.04, 0.025);
+scene.add(startArrow);
+
+// Live current heading arrow
+const curArrow = new THREE.ArrowHelper(new THREE.Vector3(0, 0, 1), new THREE.Vector3(0, 0.004, 0), 0.20, 0xf0a848, 0.04, 0.025);
+scene.add(curArrow);
+
+// Compass ring on floor
+const ringGeo = new THREE.RingGeometry(0.165, 0.172, 64);
+const ringMesh = new THREE.Mesh(ringGeo, new THREE.MeshBasicMaterial({ color: 0x4b5563, side: THREE.DoubleSide }));
+ringMesh.rotation.x = -Math.PI / 2;
+ringMesh.position.y = 0.002;
+scene.add(ringMesh);
+
+// ============================================================================
+// Build Articulated 3D Beni (LZ110)
+// ============================================================================
+const WHEEL_R = 0.044;
+const TRACK_HALF = 0.082; // half distance between wheels
+
+const beniRoot = new THREE.Group();
+scene.add(beniRoot);
+
+const matBodyDark = new THREE.MeshStandardMaterial({ color: 0x20242b, roughness: 0.42, metalness: 0.25 });
+const matShellWhite = new THREE.MeshStandardMaterial({ color: 0xe9edf2, roughness: 0.28, metalness: 0.08 });
+const matTire = new THREE.MeshStandardMaterial({ color: 0x16181c, roughness: 0.88, metalness: 0.05 });
+const matRim = new THREE.MeshStandardMaterial({ color: 0x9aa4b2, roughness: 0.35, metalness: 0.7 });
+const matMetal = new THREE.MeshStandardMaterial({ color: 0x5c6675, roughness: 0.35, metalness: 0.65 });
+const matVisor = new THREE.MeshStandardMaterial({ color: 0x0b0d12, roughness: 0.12, metalness: 0.35 });
+const matLens = new THREE.MeshStandardMaterial({ color: 0x102038, roughness: 0.05, metalness: 0.85 });
+
+function makeWheel() {
+  const g = new THREE.Group();
+  const tire = new THREE.Mesh(new THREE.CylinderGeometry(WHEEL_R, WHEEL_R, 0.026, 28), matTire);
+  tire.rotation.z = Math.PI / 2;
+  tire.castShadow = true;
+  g.add(tire);
+  const rim = new THREE.Mesh(new THREE.CylinderGeometry(WHEEL_R * 0.62, WHEEL_R * 0.62, 0.028, 16), matRim);
+  rim.rotation.z = Math.PI / 2;
+  g.add(rim);
+  // Spoke bar so wheel rotation is clearly visible!
+  const spoke = new THREE.Mesh(new THREE.BoxGeometry(0.030, WHEEL_R * 1.1, 0.008), matBodyDark);
+  g.add(spoke);
+  const spoke2 = new THREE.Mesh(new THREE.BoxGeometry(0.030, 0.008, WHEEL_R * 1.1), matBodyDark);
+  g.add(spoke2);
+  return g;
+}
+
+const wheelL = makeWheel(); // Beni's left (+X)
+const wheelR = makeWheel(); // Beni's right (-X)
+wheelL.position.set( TRACK_HALF, WHEEL_R, 0);
+wheelR.position.set(-TRACK_HALF, WHEEL_R, 0);
+beniRoot.add(wheelL, wheelR);
+
+// Leg struts (dynamically positioned each frame between wheel hub & hip socket)
+function makeLegParts() {
+  const shin = new THREE.Mesh(new THREE.BoxGeometry(0.018, 0.095, 0.024), matMetal);
+  shin.castShadow = true;
+  const thigh = new THREE.Mesh(new THREE.BoxGeometry(0.022, 0.095, 0.028), matBodyDark);
+  thigh.castShadow = true;
+  const knee = new THREE.Mesh(new THREE.CylinderGeometry(0.016, 0.016, 0.028, 16), matRim);
+  knee.rotation.z = Math.PI / 2;
+  beniRoot.add(shin, thigh, knee);
+  return { shin, thigh, knee };
+}
+const legL = makeLegParts();
+const legR = makeLegParts();
+
+// Torso group (height + roll)
+const torsoGroup = new THREE.Group();
+beniRoot.add(torsoGroup);
+
+const torsoCore = new THREE.Mesh(new THREE.BoxGeometry(0.115, 0.075, 0.105), matBodyDark);
+torsoCore.castShadow = true;
+torsoGroup.add(torsoCore);
+
+// Side hip pods
+for (const s of [-1, 1]) {
+  const pod = new THREE.Mesh(new THREE.CylinderGeometry(0.026, 0.026, 0.022, 18), matMetal);
+  pod.rotation.z = Math.PI / 2;
+  pod.position.set(s * 0.064, -0.012, 0);
+  torsoGroup.add(pod);
+}
+// Front belly stereo camera bar (2x SC035HGS)
+const stereoBar = new THREE.Mesh(new THREE.BoxGeometry(0.082, 0.018, 0.014), matVisor);
+stereoBar.position.set(0, -0.022, 0.055);
+torsoGroup.add(stereoBar);
+for (const s of [-1, 1]) {
+  const cam = new THREE.Mesh(new THREE.CylinderGeometry(0.0055, 0.0055, 0.008, 14), matLens);
+  cam.rotation.x = Math.PI / 2;
+  cam.position.set(s * 0.028, -0.022, 0.062);
+  torsoGroup.add(cam);
+}
+
+// Neck + Gimbal Yaw + Gimbal Pitch + Head
+const neckPost = new THREE.Mesh(new THREE.CylinderGeometry(0.018, 0.022, 0.036, 16), matMetal);
+neckPost.position.set(0, 0.052, 0);
+torsoGroup.add(neckPost);
+
+const gimbalYawGroup = new THREE.Group();
+gimbalYawGroup.position.set(0, 0.072, 0);
+torsoGroup.add(gimbalYawGroup);
+
+const gimbalPitchGroup = new THREE.Group();
+gimbalYawGroup.add(gimbalPitchGroup);
+
+// Head shell (cute rounded pill-box proportions like Beni LZ110)
+const headShell = new THREE.Mesh(new THREE.BoxGeometry(0.138, 0.088, 0.102), matShellWhite);
+headShell.position.set(0, 0.040, 0);
+headShell.castShadow = true;
+gimbalPitchGroup.add(headShell);
+
+// Dark front visor faceplate
+const visor = new THREE.Mesh(new THREE.BoxGeometry(0.124, 0.066, 0.012), matVisor);
+visor.position.set(0, 0.040, 0.048);
+gimbalPitchGroup.add(visor);
+
+// Central OV50H main camera bezel + lens
+const lensBezel = new THREE.Mesh(new THREE.BoxGeometry(0.026, 0.026, 0.010), matBodyDark);
+lensBezel.position.set(0, 0.042, 0.054);
+gimbalPitchGroup.add(lensBezel);
+const mainLens = new THREE.Mesh(new THREE.CylinderGeometry(0.009, 0.009, 0.008, 20), matLens);
+mainLens.rotation.x = Math.PI / 2;
+mainLens.position.set(0, 0.042, 0.058);
+gimbalPitchGroup.add(mainLens);
+
+// Cute detachable side ears
+for (const s of [-1, 1]) {
+  const ear = new THREE.Mesh(new THREE.CylinderGeometry(0.020, 0.020, 0.016, 18), matShellWhite);
+  ear.rotation.z = Math.PI / 2;
+  ear.position.set(s * 0.076, 0.048, 0);
+  ear.castShadow = true;
+  gimbalPitchGroup.add(ear);
+  const earCap = new THREE.Mesh(new THREE.CylinderGeometry(0.012, 0.012, 0.018, 16), matBodyDark);
+  earCap.rotation.z = Math.PI / 2;
+  earCap.position.set(s * 0.076, 0.048, 0);
+  gimbalPitchGroup.add(earCap);
+}
+
+// 14 SK6812 RGBW Eye LEDs on front visor (facing +Z, viewer looks toward -Z)
+// Viewer's left = -X on Beni's head (indices 0..6); Viewer's right = +X (indices 7..13)
+const ledMeshes = [];
+const ledGeo = new THREE.SphereGeometry(0.0038, 12, 12);
+for (let idx = 0; idx < 14; idx++) {
+  const isRightViewer = idx >= 7;
+  const local = idx % 7;
+  const [lx, ly] = EYE_LOCAL_2D[local];
+  const eyeCenterX = isRightViewer ? +0.036 : -0.036;
+  const mat = new THREE.MeshStandardMaterial({
+    color: 0x111111,
+    emissive: 0x000000,
+    emissiveIntensity: 2.2,
+    roughness: 0.2,
+  });
+  const m = new THREE.Mesh(ledGeo, mat);
+  m.position.set(eyeCenterX + lx * 0.0125, 0.040 + ly * 0.0125, 0.0545);
+  gimbalPitchGroup.add(m);
+  ledMeshes.push(m);
+}
+
+// Subtle eye glow point light
+const eyeLight = new THREE.PointLight(0xffdfb0, 0.15, 0.45);
+eyeLight.position.set(0, 0.040, 0.09);
+gimbalPitchGroup.add(eyeLight);
+
+// Helper to orient a 2-link leg between wheel hub (x, WHEEL_R, 0) and hip socket
+function updateLeg(leg, wheelPos, hipPos) {
+  const dx = hipPos.x - wheelPos.x;
+  const dy = hipPos.y - wheelPos.y;
+  const dist = Math.hypot(dx, dy);
+  const L = 0.095;
+  const clamped = Math.min(dist, 2 * L - 0.004);
+  const midX = (wheelPos.x + hipPos.x) * 0.5;
+  const midY = (wheelPos.y + hipPos.y) * 0.5;
+  const kneeBack = Math.sqrt(Math.max(0.0001, L * L - (clamped * 0.5) ** 2));
+  // Knee bends slightly backward (-Z) like Beni's real leg geometry
+  const kneePos = new THREE.Vector3(midX, midY, -kneeBack * 0.85);
+  leg.knee.position.copy(kneePos);
+
+  const orientBar = (mesh, a, b) => {
+    mesh.position.copy(a).add(b).multiplyScalar(0.5);
+    const dir = new THREE.Vector3().subVectors(b, a);
+    const len = dir.length();
+    mesh.scale.set(1, len / 0.095, 1);
+    mesh.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir.normalize());
+  };
+  orientBar(leg.shin, wheelPos, kneePos);
+  orientBar(leg.thigh, kneePos, hipPos);
+}
+
+// ============================================================================
+// 3. Simulator State & Kinematics
+// ============================================================================
+let mode = 'mba'; // 'mba' | 'manual' | 'sil'
+let motion = null;
+let playing = false;
+let currentFrame = 0;
+let simTime = 0;
+let headingRad = 0;
+let wheelAngleL = 0;
+let wheelAngleR = 0;
+let posX = 0, posZ = 0;
+let manualLeds = Array(14).fill('180600D0');
+let silPollTimer = null;
+
+const audioEl = document.getElementById('audio-el');
+const scrubber = document.getElementById('scrubber');
+const timecodeEl = document.getElementById('timecode');
+const btnPlay = document.getElementById('btn-play');
+const motionSelect = document.getElementById('motion-select');
+
+function applyRobotPose({ height = 16, roll = 0, gimbal_pitch = 0, gimbal_yaw = 0, heading = 0, jump_h = 0, leds = null }) {
+  // Height 0..31 -> torso center height above ground 0.11m .. 0.25m
+  const torsoY = 0.105 + (Math.max(0, Math.min(31, height)) / 31.0) * 0.135 + jump_h;
+  beniRoot.position.set(posX, 0, posZ);
+  beniRoot.rotation.y = -heading; // +heading = Beni turns to his right (CW from above)
+
+  // Update floor compass arrow
+  const dir = new THREE.Vector3(Math.sin(-heading), 0, Math.cos(-heading));
+  curArrow.setDirection(dir.normalize());
+
+  // Torso roll: positive roll tilts right
+  torsoGroup.position.set(0, torsoY, 0);
+  torsoGroup.rotation.z = -roll * 0.65;
+
+  // Gimbal head pan & tilt
+  gimbalYawGroup.rotation.y = -gimbal_yaw * 1.35;
+  gimbalPitchGroup.rotation.x = -gimbal_pitch * 0.75;
+
+  // Update 2-link legs so wheels stay planted on counter
+  const hipL = new THREE.Vector3( 0.068, -0.012, 0).applyEuler(torsoGroup.rotation).add(torsoGroup.position);
+  const hipR = new THREE.Vector3(-0.068, -0.012, 0).applyEuler(torsoGroup.rotation).add(torsoGroup.position);
+  wheelL.position.set( TRACK_HALF, WHEEL_R + jump_h, 0);
+  wheelR.position.set(-TRACK_HALF, WHEEL_R + jump_h, 0);
+  wheelL.rotation.x = wheelAngleL;
+  wheelR.rotation.x = wheelAngleR;
+  updateLeg(legL, wheelL.position, hipL);
+  updateLeg(legR, wheelR.position, hipR);
+
+  // Update 14 RGBW LEDs (3D + 2D SVG)
+  if (leds && leds.length === 14) {
+    let avgR = 0, avgG = 0, avgB = 0;
+    for (let i = 0; i < 14; i++) {
+      const c = rgbwHexToCss(leds[i]);
+      avgR += c.r; avgG += c.g; avgB += c.b;
+      const mat = ledMeshes[i].material;
+      mat.color.setRGB(c.r / 255, c.g / 255, c.b / 255);
+      mat.emissive.setRGB(c.r / 255, c.g / 255, c.b / 255);
+      mat.emissiveIntensity = 0.25 + c.intensity * 2.4;
+      const svgC = document.getElementById(`svg-led-${i}`);
+      if (svgC) svgC.setAttribute('fill', c.css);
+    }
+    eyeLight.color.setRGB(avgR / (14 * 255), avgG / (14 * 255), avgB / (14 * 255));
+    eyeLight.intensity = 0.08 + ((avgR + avgG + avgB) / (14 * 3 * 255)) * 0.45;
+  }
+}
+
+function drawSparklines(frameIdx) {
+  const canvas = document.getElementById('spark-canvas');
+  const ctx = canvas.getContext('2d');
+  const W = canvas.width, H = canvas.height;
+  ctx.clearRect(0, 0, W, H);
+  if (!motion) return;
+  const fc = motion.frame_count;
+  const series = [
+    { key: 'roll',          color: '#f0a848', lo: -0.8, hi: 0.8 },
+    { key: 'gimbal_pitch',  color: '#58a6ff', lo: -0.8, hi: 0.8 },
+    { key: 'body_yaw_rate', color: '#f85149', lo: -0.6, hi: 0.6 },
+    { key: 'height',        color: '#3fb950', lo: 6.0,  hi: 31.0 },
+  ];
+  // Midline
+  ctx.strokeStyle = '#242b35'; ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.moveTo(0, H / 2); ctx.lineTo(W, H / 2); ctx.stroke();
+
+  for (const s of series) {
+    const arr = motion.channels[s.key];
+    if (!arr || !arr.length) continue;
+    ctx.strokeStyle = s.color; ctx.lineWidth = 1.4;
+    ctx.beginPath();
+    const step = Math.max(1, Math.floor(fc / W));
+    for (let i = 0; i < fc; i += step) {
+      const x = (i / Math.max(1, fc - 1)) * W;
+      const y = H - ((arr[i] - s.lo) / (s.hi - s.lo)) * (H - 8) - 4;
+      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    }
+    ctx.stroke();
+  }
+  // Playhead
+  const px = (frameIdx / Math.max(1, fc - 1)) * W;
+  ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 1.5;
+  ctx.beginPath(); ctx.moveTo(px, 0); ctx.lineTo(px, H); ctx.stroke();
+}
+
+function loadMotionData(data) {
+  motion = data;
+  currentFrame = 0;
+  simTime = 0;
+  headingRad = 0;
+  posX = 0; posZ = 0;
+  playing = false;
+  btnPlay.textContent = '▶ Play';
+
+  scrubber.max = Math.max(0, motion.frame_count - 1);
+  scrubber.value = 0;
+
+  document.getElementById('info-name').textContent = motion.name;
+  document.getElementById('motion-meta').textContent = `${motion.frame_count}f · ${motion.duration_s.toFixed(2)}s`;
+  const an = motion.analysis;
+  const badge = document.getElementById('safety-badge');
+  if (an.counter_safe) {
+    badge.className = 'hud-badge safe';
+    badge.textContent = '✓ COUNTER SAFE (vel_x=0, jump=0)';
+  } else {
+    badge.className = 'hud-badge warn';
+    badge.textContent = '⚠ NOT COUNTER SAFE';
+  }
+  document.getElementById('safety-warnings').textContent = an.warnings.join(' · ');
+  document.getElementById('info-drift').textContent =
+    `${an.final_heading_ideal_deg >= 0 ? '+' : ''}${an.final_heading_ideal_deg.toFixed(1)}° / ${an.final_heading_lag_deg >= 0 ? '+' : ''}${an.final_heading_lag_deg.toFixed(1)}°`;
+
+  if (motion.audio_url) {
+    audioEl.src = motion.audio_url;
+    audioEl.load();
+    document.getElementById('audio-status').textContent =
+      motion.audio && motion.audio[0] ? motion.audio[0].path.split('/').pop() : 'Audio ready';
+  } else {
+    audioEl.removeAttribute('src');
+    document.getElementById('audio-status').textContent =
+      motion.audio && motion.audio[0] ? `Expected ${motion.audio[0].path.split('/').pop()} (drop .wav to sync)` : 'No audio track';
+  }
+  renderFrame(0);
+}
+
+function renderFrame(f) {
+  if (!motion) return;
+  const fc = motion.frame_count;
+  f = Math.max(0, Math.min(fc - 1, Math.floor(f)));
+  currentFrame = f;
+  scrubber.value = f;
+
+  const ch = motion.channels;
+  const byaw = ch.body_yaw_rate ? ch.body_yaw_rate[f] : 0;
+  const gyaw = ch.gimbal_yaw ? ch.gimbal_yaw[f] : 0;
+  const gpitch = ch.gimbal_pitch ? ch.gimbal_pitch[f] : 0;
+  const roll = ch.roll ? ch.roll[f] : 0;
+  const height = ch.height ? ch.height[f] : 16.0;
+  const jump = ch.jump && ch.jump[f] ? (ch.jump_height_m ? ch.jump_height_m[f] : 0.10) : 0;
+
+  const useLag = document.getElementById('chk-yaw-lag').checked;
+  const hArr = useLag ? motion.analysis.heading_lag_deg : motion.analysis.heading_ideal_deg;
+  const hDeg = hArr && hArr.length > f ? hArr[f] : 0;
+  headingRad = (hDeg * Math.PI) / 180.0;
+
+  // Spin wheels proportionally to heading
+  wheelAngleL =  (headingRad * TRACK_HALF) / WHEEL_R;
+  wheelAngleR = -(headingRad * TRACK_HALF) / WHEEL_R;
+
+  const leds = motion.led_frames && motion.led_frames.length > f ? motion.led_frames[f] : null;
+  applyRobotPose({ height, roll, gimbal_pitch: gpitch, gimbal_yaw: gyaw, heading: headingRad, jump_h: jump, leds });
+
+  document.getElementById('val-byaw').textContent = byaw.toFixed(3);
+  document.getElementById('val-gyaw').textContent = gyaw.toFixed(3);
+  document.getElementById('val-gpitch').textContent = gpitch.toFixed(3);
+  document.getElementById('val-roll').textContent = roll.toFixed(3);
+  document.getElementById('val-height').textContent = height.toFixed(2);
+  document.getElementById('info-heading').textContent = `${hDeg >= 0 ? '+' : ''}${hDeg.toFixed(1)}°`;
+  timecodeEl.textContent = `${(f / motion.fps).toFixed(2)}s / ${motion.duration_s.toFixed(2)}s · f${f}`;
+  drawSparklines(f);
+}
+
+// ============================================================================
+// 4. Playback Loop & UI Wiring
+// ============================================================================
+let lastTs = performance.now();
+function animate(now) {
+  requestAnimationFrame(animate);
+  const dt = Math.min(0.05, (now - lastTs) / 1000.0);
+  lastTs = now;
+
+  if (mode === 'mba' && playing && motion) {
+    const spd = parseFloat(document.getElementById('speed-select').value);
+    if (audioEl.src && !audioEl.paused && !audioEl.ended) {
+      simTime = audioEl.currentTime;
+    } else {
+      simTime += dt * spd;
+    }
+    const f = Math.floor(simTime * motion.fps);
+    if (f >= motion.frame_count) {
+      if (document.getElementById('chk-loop').checked) {
+        simTime = 0;
+        if (audioEl.src) { audioEl.currentTime = 0; audioEl.play().catch(() => {}); }
+        renderFrame(0);
+      } else {
+        playing = false;
+        btnPlay.textContent = '▶ Play';
+        renderFrame(motion.frame_count - 1);
+      }
+    } else {
+      renderFrame(f);
+    }
+  } else if (mode === 'manual') {
+    const byaw = parseFloat(document.getElementById('sl-byaw').value);
+    if (Math.abs(byaw) > 1e-4) {
+      headingRad += byaw * 3.0 * dt;
+      wheelAngleL =  (headingRad * TRACK_HALF) / WHEEL_R;
+      wheelAngleR = -(headingRad * TRACK_HALF) / WHEEL_R;
+      document.getElementById('info-heading').textContent = `${(headingRad * 180 / Math.PI).toFixed(1)}°`;
+    }
+    applyRobotPose({
+      height: parseFloat(document.getElementById('sl-height').value),
+      roll: parseFloat(document.getElementById('sl-roll').value),
+      gimbal_pitch: parseFloat(document.getElementById('sl-gpitch').value),
+      gimbal_yaw: parseFloat(document.getElementById('sl-gyaw').value),
+      heading: headingRad,
+      leds: manualLeds,
+    });
+  }
+
+  controls.update();
+  renderer.render(scene, camera);
+}
+requestAnimationFrame(animate);
+
+// Transport controls
+btnPlay.addEventListener('click', () => {
+  if (!motion) return;
+  playing = !playing;
+  btnPlay.textContent = playing ? '⏸ Pause' : '▶ Play';
+  const spd = parseFloat(document.getElementById('speed-select').value);
+  if (playing) {
+    if (currentFrame >= motion.frame_count - 1) { simTime = 0; currentFrame = 0; }
+    if (audioEl.src) {
+      audioEl.playbackRate = spd;
+      audioEl.currentTime = simTime;
+      audioEl.play().catch(() => {});
+    }
+  } else if (audioEl.src) {
+    audioEl.pause();
+  }
+});
+
+document.getElementById('btn-restart').addEventListener('click', () => {
+  if (!motion) return;
+  simTime = 0;
+  if (audioEl.src) audioEl.currentTime = 0;
+  renderFrame(0);
+});
+
+scrubber.addEventListener('input', () => {
+  if (!motion) return;
+  const f = parseInt(scrubber.value, 10);
+  simTime = f / motion.fps;
+  if (audioEl.src) audioEl.currentTime = simTime;
+  renderFrame(f);
+});
+
+document.getElementById('speed-select').addEventListener('change', (e) => {
+  audioEl.playbackRate = parseFloat(e.target.value);
+});
+
+document.getElementById('chk-yaw-lag').addEventListener('change', () => {
+  if (motion) renderFrame(currentFrame);
+});
+
+// Camera presets
+const CAM_PRESETS = {
+  hero:  { pos: [0.42, 0.34, 0.56], tgt: [0, 0.16, 0] },
+  front: { pos: [0.00, 0.22, 0.58], tgt: [0, 0.17, 0] },
+  top:   { pos: [0.00, 0.85, 0.01], tgt: [0, 0.00, 0] },
+  side:  { pos: [0.60, 0.22, 0.00], tgt: [0, 0.16, 0] },
+};
+document.querySelectorAll('[data-cam]').forEach((b) => {
+  b.addEventListener('click', () => {
+    const p = CAM_PRESETS[b.dataset.cam];
+    camera.position.set(...p.pos);
+    controls.target.set(...p.tgt);
+    controls.update();
+  });
+});
+
+document.getElementById('btn-reset-pos').addEventListener('click', () => {
+  headingRad = 0; posX = 0; posZ = 0;
+  if (motion && mode === 'mba') renderFrame(currentFrame);
+});
+
+// Mode tabs
+document.querySelectorAll('.tab').forEach((t) => {
+  t.addEventListener('click', () => {
+    document.querySelectorAll('.tab').forEach((x) => x.classList.remove('active'));
+    t.classList.add('active');
+    mode = t.dataset.mode;
+    document.getElementById('card-telemetry').style.display = mode === 'mba' ? '' : 'none';
+    document.getElementById('card-manual').style.display = mode === 'manual' ? '' : 'none';
+    document.getElementById('card-sil').style.display = mode === 'sil' ? '' : 'none';
+    if (mode !== 'mba' && playing) { playing = false; btnPlay.textContent = '▶ Play'; audioEl.pause(); }
+    if (mode === 'sil') startSilPolling(); else stopSilPolling();
+  });
+});
+
+// Manual sliders & eye presets
+for (const [id, sv] of [['sl-height','sv-height'],['sl-roll','sv-roll'],['sl-gpitch','sv-gpitch'],['sl-gyaw','sv-gyaw'],['sl-byaw','sv-byaw']]) {
+  const el = document.getElementById(id);
+  el.addEventListener('input', () => { document.getElementById(sv).textContent = parseFloat(el.value).toFixed(2); });
+}
+document.querySelectorAll('[data-eye]').forEach((b) => {
+  b.addEventListener('click', () => { manualLeds = Array(14).fill(b.dataset.eye); });
+});
+document.getElementById('btn-manual-zero').addEventListener('click', () => {
+  document.getElementById('sl-height').value = 16; document.getElementById('sv-height').textContent = '16.0';
+  for (const [id, sv] of [['sl-roll','sv-roll'],['sl-gpitch','sv-gpitch'],['sl-gyaw','sv-gyaw'],['sl-byaw','sv-byaw']]) {
+    document.getElementById(id).value = 0; document.getElementById(sv).textContent = '0.00';
+  }
+  headingRad = 0;
+});
+
+// Tier 2 SIL polling
+function startSilPolling() {
+  stopSilPolling();
+  silPollTimer = setInterval(async () => {
+    try {
+      const r = await fetch('/api/live');
+      const s = await r.json();
+      headingRad += (s.body_yaw_rate || 0) * 3.0 * 0.02;
+      wheelAngleL =  (headingRad * TRACK_HALF) / WHEEL_R;
+      wheelAngleR = -(headingRad * TRACK_HALF) / WHEEL_R;
+      applyRobotPose({
+        height: s.height ?? 16,
+        roll: s.roll ?? 0,
+        gimbal_pitch: s.gimbal_pitch ?? 0,
+        gimbal_yaw: s.gimbal_yaw ?? 0,
+        heading: headingRad,
+        jump_h: s.jump ? 0.10 : 0,
+        leds: s.leds || manualLeds,
+      });
+      document.getElementById('sil-status').textContent = s.label || 'Connected';
+    } catch {}
+  }, 20);
+}
+function stopSilPolling() {
+  if (silPollTimer) { clearInterval(silPollTimer); silPollTimer = null; }
+}
+
+// File uploads & drag-and-drop
+async function uploadMbaFile(file) {
+  const buf = await file.arrayBuffer();
+  const r = await fetch('/api/upload', { method: 'POST', body: buf });
+  const data = await r.json();
+  if (data.error) { alert('MBA decode error: ' + data.error); return; }
+  loadMotionData(data);
+}
+function loadLocalWavFile(file) {
+  const url = URL.createObjectURL(file);
+  audioEl.src = url;
+  audioEl.load();
+  document.getElementById('audio-status').textContent = file.name;
+}
+document.getElementById('mba-file-input').addEventListener('change', (e) => {
+  if (e.target.files[0]) uploadMbaFile(e.target.files[0]);
+});
+document.getElementById('wav-file-input').addEventListener('change', (e) => {
+  if (e.target.files[0]) loadLocalWavFile(e.target.files[0]);
+});
+
+const vpWrap = document.getElementById('viewport-wrap');
+const dropOverlay = document.getElementById('drop-overlay');
+vpWrap.addEventListener('dragover', (e) => { e.preventDefault(); dropOverlay.classList.add('show'); });
+vpWrap.addEventListener('dragleave', () => dropOverlay.classList.remove('show'));
+vpWrap.addEventListener('drop', (e) => {
+  e.preventDefault(); dropOverlay.classList.remove('show');
+  for (const f of e.dataTransfer.files) {
+    if (f.name.endsWith('.mba')) uploadMbaFile(f);
+    else if (/\.(wav|mp3|ogg)$/i.test(f.name)) loadLocalWavFile(f);
+  }
+});
+
+// Resize handling
+window.addEventListener('resize', () => {
+  camera.aspect = container.clientWidth / container.clientHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(container.clientWidth, container.clientHeight);
+});
+
+// Initial load from server
+async function bootstrap() {
+  const res = await fetch('/api/list');
+  const lst = await res.json();
+  motionSelect.innerHTML = '';
+  for (const name of lst.motions) {
+    const opt = document.createElement('option');
+    opt.value = name; opt.textContent = name;
+    if (name === lst.default) opt.selected = true;
+    motionSelect.appendChild(opt);
+  }
+  motionSelect.addEventListener('change', async () => {
+    const r = await fetch(`/api/motion?name=${encodeURIComponent(motionSelect.value)}`);
+    loadMotionData(await r.json());
+  });
+  if (lst.default) {
+    const r = await fetch(`/api/motion?name=${encodeURIComponent(lst.default)}`);
+    loadMotionData(await r.json());
+  } else {
+    applyRobotPose({ height: 16, leds: manualLeds });
+  }
+}
+bootstrap();
+</script>
+</body>
+</html>
