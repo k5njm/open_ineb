@@ -8,6 +8,7 @@ import (
 	"image/color"
 	"image/jpeg"
 	"math"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -271,5 +272,64 @@ func TestRemoteControllerDisarmAndEStopDrainAndResetJump(t *testing.T) {
 	elines := strings.Split(strings.TrimSpace(string(eraw)), "\n")
 	if len(elines) != 3 {
 		t.Fatalf("expected 3 drained E-STOP packets, got %d", len(elines))
+	}
+}
+
+func TestSafeMediaPathAndUploadRejectsXSSAndControlChars(t *testing.T) {
+	badNames := []string{
+		"",
+		".",
+		"..",
+		"../etc/passwd",
+		"a/b.wav",
+		`foo<img src=x onerror=alert(1)>.wav`,
+		"Nick's clip.wav",
+		`clip"quote.wav`,
+		"clip`tick.wav",
+		"bad\nname.wav",
+		"bad\x00name.wav",
+	}
+	for _, name := range badNames {
+		if _, err := safeMediaPath("uploads", name); err == nil {
+			t.Fatalf("safeMediaPath accepted unsafe filename %q", name)
+		}
+	}
+	if _, err := safeMediaPath("uploads", "clip_01 (ok).wav"); err != nil {
+		t.Fatalf("safeMediaPath rejected valid filename: %v", err)
+	}
+
+	// Verify handleMediaUpload rejects unsafe filenames and accepts clean ones
+	origUploads := mediaAreas["uploads"]
+	tmpDir := t.TempDir()
+	mediaAreas["uploads"] = tmpDir
+	t.Cleanup(func() { mediaAreas["uploads"] = origUploads })
+
+	makeUploadReq := func(fname string) *http.Request {
+		var body bytes.Buffer
+		mw := multipart.NewWriter(&body)
+		fw, err := mw.CreateFormFile("file", fname)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = fw.Write([]byte("hello"))
+		_ = mw.Close()
+		req := httptest.NewRequest(http.MethodPost, "/api/media/upload?area=uploads", &body)
+		req.Header.Set("Content-Type", mw.FormDataContentType())
+		return req
+	}
+
+	rec := httptest.NewRecorder()
+	handleMediaUpload(rec, makeUploadReq(`<svg onload=alert(1)>.wav`))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for XSS upload filename, got %d (%s)", rec.Code, rec.Body.String())
+	}
+
+	rec = httptest.NewRecorder()
+	handleMediaUpload(rec, makeUploadReq(`safe_clip-1.wav`))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for clean upload filename, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	if _, err := os.Stat(filepath.Join(tmpDir, "safe_clip-1.wav")); err != nil {
+		t.Fatalf("uploaded file missing: %v", err)
 	}
 }

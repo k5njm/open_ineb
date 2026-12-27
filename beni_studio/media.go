@@ -27,13 +27,32 @@ type MediaEntry struct {
 	PreviewName string `json:"preview_name,omitempty"`
 }
 
+func validateMediaFilename(name string) error {
+	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\\") {
+		return fmt.Errorf("invalid filename")
+	}
+	for _, r := range name {
+		if r < 0x20 || r == 0x7f {
+			return fmt.Errorf("filename contains control characters")
+		}
+		switch r {
+		case '<', '>', '"', '\'', '`':
+			return fmt.Errorf("filename contains forbidden character %q", r)
+		}
+	}
+	return nil
+}
+
 func safeMediaPath(area, name string) (string, error) {
 	root, ok := mediaAreas[area]
 	if !ok {
 		return "", fmt.Errorf("unknown media area")
 	}
+	if err := validateMediaFilename(name); err != nil {
+		return "", err
+	}
 	base := filepath.Base(name)
-	if base == "" || base == "." || base == ".." || strings.ContainsAny(name, "/\\") {
+	if base != name {
 		return "", fmt.Errorf("invalid filename")
 	}
 	return filepath.Join(root, base), nil
@@ -191,10 +210,16 @@ func handleMediaUpload(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		fname := filepath.Base(strings.TrimSpace(part.FileName()))
-		if fname == "" || fname == "." || fname == ".." {
+		rawName := strings.TrimSpace(part.FileName())
+		if rawName == "" {
 			_ = part.Close()
 			continue
+		}
+		fname := filepath.Base(rawName)
+		if err := validateMediaFilename(fname); err != nil {
+			_ = part.Close()
+			http.Error(w, "invalid upload filename: "+err.Error(), http.StatusBadRequest)
+			return
 		}
 		dest := filepath.Join(root, fname)
 		out, err := os.Create(dest)
