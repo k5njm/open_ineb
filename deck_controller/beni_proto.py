@@ -140,7 +140,7 @@ class ControlCtrlCmd:
 
     seq_num: int = 0
     horizontal_mode: int = 1
-    horizontal_frame: int = 1
+    horizontal_frame: int = 0
     velocity_x: float = 0.0
     velocity_y: float = 0.0
     yaw_mode: int = 1
@@ -153,9 +153,9 @@ class ControlCtrlCmd:
     height: float = 0.5
     pitch_angle: float = 0.0
     roll_angle: float = 0.0
-    loco_profile: int = 1  # 0=chill, 1=normal, 2=sport
+    loco_profile: int = 0  # 0=standing/manual (low-level), 1=normal, 2=sport
     action_trigger: int = 0  # 1=jump
-    target_state: int = 0
+    target_state: int = 3  # 0=Released/Sit, 3=Active/Stand
     jump_height: float = 0.18
     jump_distance: float = 0.0
     timestamp_ns: int = 0
@@ -188,7 +188,7 @@ class ControlCtrlCmd:
     @classmethod
     def decode(cls, buf: bytes) -> "ControlCtrlCmd":
         seq, body = _unwrap(buf)
-        obj = cls(seq_num=seq, horizontal_mode=0, horizontal_frame=0, yaw_mode=0, gimbal_pitch_mode=0, height=0.0, loco_profile=0, jump_height=0.0)
+        obj = cls(seq_num=seq, horizontal_mode=0, horizontal_frame=0, yaw_mode=0, gimbal_pitch_mode=0, height=0.0, loco_profile=0, target_state=0, jump_height=0.0)
         for fnum, wtype, val in _parse_fields(body):
             if fnum == 1 and isinstance(val, int):
                 obj.horizontal_mode = val

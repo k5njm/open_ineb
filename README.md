@@ -74,4 +74,5 @@ Start with these three guides under [`docs/`](docs/):
 
 ## Credits & Acknowledgments
 
+- **[saphid/beni-lab](https://github.com/saphid/beni-lab)** & **[beni.saphid.app](https://beni.saphid.app/)** *(MIT — `Copyright (c) 2026 saphid and beni-lab contributors`)* — Huge thanks to [@saphid](https://github.com/saphid) for the Part 1 physical teardown photos, 62-build firmware & `MD-TS` transport-security research, the **Star Wars astromech procedural voice synthesizer** (`droid_voice.py`, adapted into `beni_studio/droid_voice.go` and `tools/device_opt/beni-droid-voice`), and the **trimmed-mean room-light eye brightness adaptation** (`eye_lighting.py`, adapted into `beni_studio/eye_lighting.go`).
 - **[a-bissell/Latchkey](https://github.com/a-bissell/Latchkey)** *(formerly `BeniBust`)* — Huge thanks to [@a-bissell](https://github.com/a-bissell) for pioneering the hardware-verified `hbre` root approach on `V26.11` and catching critical `dm-verity` / `shared_blocks` / slot-commit bricking hazards early.

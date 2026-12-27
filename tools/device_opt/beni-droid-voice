@@ -1,0 +1,331 @@
+#!/blackbox/opt/bin/python3
+"""beni-droid-voice — Pure-stdlib Star Wars astromech voice synthesizer for Beni (LZ110).
+
+Synthesizes expressive multi-syllable droid beeps, FM frequency glides, harmonic
+warbles, and ring-modulated trills with zero external dependencies (runs directly
+on Beni's Python 3.12 or any desktop host) and plays through live `md_audio` via
+`/md/bin/test_audio_file_player`.
+
+Adapted from the procedural Star Wars droid voice synthesizer in saphid/beni-lab
+(`beni-droid/src/beni_droid/droid_voice.py`, https://github.com/saphid/beni-lab):
+
+  MIT License — Copyright (c) 2026 saphid and beni-lab contributors
+  Permission is hereby granted, free of charge, to any person obtaining a copy
+  of this software and associated documentation files (the "Software"), to deal
+  in the Software without restriction, including without limitation the rights
+  to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+  copies of the Software, subject to inclusion of this copyright & permission
+  notice in all copies or substantial portions of the Software.
+
+Usage:
+  beni-droid-voice affirmative                     Play upbeat beep-boop-weep on Beni
+  beni-droid-voice excited --persona bd1           BD-1 persona excited trill
+  beni-droid-voice grumble --persona chopper       Chopper persona reluctant mutter
+  beni-droid-voice --list                          List all 21 styles & 3 personas
+  beni-droid-voice happy --out /tmp/happy.wav      Write WAV only without playing
+"""
+
+from __future__ import annotations
+
+import argparse
+import array
+import io
+import math
+import os
+import random
+import subprocess
+import sys
+import tempfile
+import wave
+from pathlib import Path
+
+SAMPLE_RATE = 24_000  # Compact, fast pure-Python synth; auto-resampled by md_audio
+
+PERSONA_PARAMS: dict[str, dict[str, float]] = {
+    "astromech": {"pitch_mul": 1.00, "fm_scale": 1.00, "ring_mix": 0.14, "speed": 1.00},
+    "bd1":       {"pitch_mul": 1.28, "fm_scale": 1.15, "ring_mix": 0.09, "speed": 1.12},
+    "chopper":   {"pitch_mul": 0.78, "fm_scale": 1.35, "ring_mix": 0.28, "speed": 1.06},
+}
+
+DROID_STYLES: tuple[str, ...] = (
+    "affirmative", "excited", "happy", "curious", "alert", "sad", "playful",
+    "giggle", "listening", "thinking", "fanfare", "scared", "sleepy", "smug",
+    "indignant", "suspicious", "sheepish", "grumble", "purr", "greet", "negative",
+)
+
+
+def _synth_syllable(
+    sr: int,
+    dur_s: float,
+    f_start: float,
+    f_end: float,
+    *,
+    curve: float = 1.0,
+    fm_rate: float = 0.0,
+    fm_depth: float = 0.0,
+    ring_hz: float = 0.0,
+    ring_mix: float = 0.0,
+    brightness: float = 0.45,
+    amp: float = 0.90,
+    chatter: float = 0.0,
+) -> list[float]:
+    n = max(48, int(round(dur_s * sr)))
+    inv_sr = 1.0 / sr
+    inv_dur = 1.0 / max(dur_s, 1e-4)
+    f0 = max(f_start, 40.0)
+    ratio = max(f_end, 40.0) / f0
+    two_pi = 2.0 * math.pi
+    att_n = max(1, min(n // 3, int(0.008 * sr)))
+    rel_n = max(1, min(n // 2, int(0.018 * sr)))
+    rel_start = n - rel_n
+
+    phase = 0.0
+    out: list[float] = [0.0] * n
+    b2 = brightness * 0.36
+    b3 = brightness * 0.16
+    has_fm = fm_rate > 0.0 and fm_depth > 0.0
+    has_ring = ring_hz > 0.0 and ring_mix > 0.0
+    has_chatter = chatter > 0.0
+
+    for i in range(n):
+        t = i * inv_sr
+        u = t * inv_dur
+        if u > 1.0:
+            u = 1.0
+        freq = f0 * (ratio ** (u ** curve))
+        if has_fm:
+            freq *= 1.0 + fm_depth * math.sin(two_pi * fm_rate * t)
+        phase += two_pi * freq * inv_sr
+
+        sig = math.sin(phase) + b2 * math.sin(2.0 * phase + 0.3) + b3 * math.sin(3.0 * phase)
+        if has_ring:
+            carrier = math.sin(two_pi * ring_hz * t)
+            sig = (1.0 - ring_mix) * sig + ring_mix * (sig * carrier * 1.4)
+        if has_chatter:
+            sig *= 0.65 + 0.35 * math.sin(two_pi * chatter * t)
+
+        if i < att_n:
+            env = i / att_n
+        elif i >= rel_start:
+            env = (n - 1 - i) / max(1, rel_n - 1) if rel_n > 1 else 0.0
+        else:
+            env = 1.0
+
+        out[i] = math.tanh(sig * 1.05) * env * amp
+    return out
+
+
+def synthesize_wav(
+    style: str = "affirmative",
+    *,
+    persona: str = "astromech",
+    volume: float = 0.85,
+    seed: int | None = None,
+    sample_rate: int = SAMPLE_RATE,
+) -> bytes:
+    style_key = style.lower().strip()
+    if style_key not in DROID_STYLES:
+        raise ValueError(f"Unknown style {style!r}; valid: {', '.join(DROID_STYLES)}")
+    persona_key = persona.lower().strip()
+    if persona_key not in PERSONA_PARAMS:
+        raise ValueError(f"Unknown persona {persona!r}; valid: {', '.join(PERSONA_PARAMS)}")
+
+    p = PERSONA_PARAMS[persona_key]
+    rng = random.Random(seed)
+    pm = p["pitch_mul"] * rng.uniform(0.95, 1.06)
+    fm_s = p["fm_scale"]
+    rm = p["ring_mix"]
+    spd = p["speed"]
+    sr = sample_rate
+
+    notes: list[tuple[float, float, float, float, dict[str, float]]] = []
+    if style_key == "listening":
+        notes = [
+            (0.065, 980 * pm, 1480 * pm, 0.022, {"brightness": 0.45, "amp": 0.85}),
+            (0.095, 1480 * pm, 2180 * pm, 0.018, {"curve": 1.35, "fm_rate": 18, "fm_depth": 0.05 * fm_s, "brightness": 0.55, "amp": 0.90}),
+        ]
+    elif style_key == "negative":
+        notes = [
+            (0.105, 640 * pm, 420 * pm, 0.032, {"ring_hz": 180, "ring_mix": rm * 1.6, "brightness": 0.40, "amp": 0.90}),
+            (0.165, 430 * pm, 230 * pm, 0.022, {"curve": 0.85, "fm_rate": 24, "fm_depth": 0.08 * fm_s, "ring_hz": 140, "ring_mix": rm * 1.5, "brightness": 0.35, "amp": 0.88}),
+        ]
+    elif style_key == "thinking":
+        notes = [
+            (0.045, 920 * pm, 1180 * pm, 0.025, {"brightness": 0.30, "amp": 0.55}),
+            (0.050, 1280 * pm, 1080 * pm, 0.015, {"brightness": 0.30, "amp": 0.50}),
+        ]
+    elif style_key == "affirmative":
+        notes = [
+            (0.070, 980 * pm, 1420 * pm, 0.024, {"brightness": 0.45, "ring_hz": 240, "ring_mix": rm}),
+            (0.060, 1520 * pm, 1220 * pm, 0.022, {"brightness": 0.40}),
+            (0.095, 1340 * pm, 2050 * pm, 0.020, {"fm_rate": 24, "fm_depth": 0.06 * fm_s, "brightness": 0.55}),
+        ]
+    elif style_key == "happy":
+        notes = [
+            (0.065, 880 * pm, 1240 * pm, 0.020, {"brightness": 0.45}),
+            (0.060, 1320 * pm, 1760 * pm, 0.018, {"brightness": 0.55, "ring_hz": 310, "ring_mix": rm}),
+            (0.055, 1650 * pm, 1480 * pm, 0.020, {"brightness": 0.40}),
+            (0.115, 1540 * pm, 2420 * pm, 0.020, {"fm_rate": 32, "fm_depth": 0.08 * fm_s, "chatter": 26, "brightness": 0.60}),
+        ]
+    elif style_key == "excited":
+        notes = [
+            (0.055, 1100 * pm, 1950 * pm, 0.014, {"brightness": 0.60}),
+            (0.050, 1850 * pm, 2680 * pm, 0.014, {"fm_rate": 38, "fm_depth": 0.09 * fm_s, "brightness": 0.65}),
+            (0.055, 1500 * pm, 2350 * pm, 0.016, {"ring_hz": 380, "ring_mix": rm * 1.2, "brightness": 0.60}),
+            (0.125, 1900 * pm, 3150 * pm, 0.018, {"fm_rate": 42, "fm_depth": 0.11 * fm_s, "chatter": 32, "brightness": 0.70}),
+        ]
+    elif style_key == "fanfare":
+        notes = [
+            (0.075, 1050 * pm, 1580 * pm, 0.022, {"brightness": 0.55}),
+            (0.070, 1580 * pm, 2120 * pm, 0.022, {"brightness": 0.60, "ring_hz": 280, "ring_mix": rm}),
+            (0.065, 1800 * pm, 2400 * pm, 0.020, {"brightness": 0.60}),
+            (0.165, 2200 * pm, 3050 * pm, 0.025, {"fm_rate": 28, "fm_depth": 0.09 * fm_s, "chatter": 22, "brightness": 0.65}),
+            (0.090, 2650 * pm, 1980 * pm, 0.020, {"brightness": 0.45}),
+        ]
+    elif style_key == "curious":
+        notes = [
+            (0.090, 960 * pm, 760 * pm, 0.025, {"brightness": 0.35, "ring_hz": 190, "ring_mix": rm}),
+            (0.065, 840 * pm, 1140 * pm, 0.022, {"brightness": 0.45}),
+            (0.140, 1050 * pm, 2180 * pm, 0.020, {"curve": 1.45, "fm_rate": 16, "fm_depth": 0.05 * fm_s, "brightness": 0.55}),
+        ]
+    elif style_key == "playful":
+        notes = [
+            (0.065, 1450 * pm, 980 * pm, 0.022, {"brightness": 0.50}),
+            (0.060, 1120 * pm, 1920 * pm, 0.018, {"fm_rate": 28, "fm_depth": 0.08 * fm_s, "brightness": 0.55}),
+            (0.085, 2150 * pm, 1380 * pm, 0.022, {"ring_hz": 320, "ring_mix": rm, "brightness": 0.50}),
+            (0.075, 1520 * pm, 2250 * pm, 0.020, {"brightness": 0.55}),
+        ]
+    elif style_key == "giggle":
+        for i in range(5):
+            f0 = (1300 + i * 160 + rng.uniform(-90, 90)) * pm
+            notes.append((0.048, f0, f0 * 1.38, 0.016, {"fm_rate": 36, "fm_depth": 0.07 * fm_s, "brightness": 0.55}))
+    elif style_key == "alert":
+        notes = [
+            (0.085, 2100 * pm, 1150 * pm, 0.022, {"fm_rate": 45, "fm_depth": 0.12 * fm_s, "ring_hz": 420, "ring_mix": rm * 1.5, "brightness": 0.75}),
+            (0.095, 1850 * pm, 880 * pm, 0.020, {"fm_rate": 40, "fm_depth": 0.10 * fm_s, "ring_hz": 360, "ring_mix": rm * 1.5, "brightness": 0.70}),
+        ]
+    elif style_key == "scared":
+        notes = [
+            (0.075, 2600 * pm, 1900 * pm, 0.015, {"fm_rate": 52, "fm_depth": 0.14 * fm_s, "brightness": 0.75}),
+            (0.150, 2950 * pm, 1450 * pm, 0.018, {"fm_rate": 58, "fm_depth": 0.16 * fm_s, "chatter": 38, "brightness": 0.80}),
+            (0.095, 1750 * pm, 920 * pm, 0.020, {"fm_rate": 34, "fm_depth": 0.10 * fm_s, "brightness": 0.60}),
+        ]
+    elif style_key == "sad":
+        notes = [
+            (0.130, 1150 * pm, 790 * pm, 0.035, {"fm_rate": 9, "fm_depth": 0.03 * fm_s, "brightness": 0.25}),
+            (0.160, 780 * pm, 480 * pm, 0.030, {"curve": 0.85, "fm_rate": 7, "fm_depth": 0.03 * fm_s, "brightness": 0.20}),
+            (0.190, 520 * pm, 310 * pm, 0.025, {"brightness": 0.15, "amp": 0.75}),
+        ]
+    elif style_key == "sleepy":
+        notes = [
+            (0.120, 760 * pm, 580 * pm, 0.040, {"brightness": 0.18, "amp": 0.70}),
+            (0.180, 540 * pm, 340 * pm, 0.030, {"brightness": 0.14, "amp": 0.65}),
+        ]
+    elif style_key == "smug":
+        notes = [
+            (0.060, 1120 * pm, 1520 * pm, 0.018, {"brightness": 0.50}),
+            (0.055, 1620 * pm, 1280 * pm, 0.020, {"ring_hz": 260, "ring_mix": rm, "brightness": 0.45}),
+            (0.115, 1480 * pm, 2280 * pm, 0.018, {"fm_rate": 24, "fm_depth": 0.07 * fm_s, "brightness": 0.60}),
+            (0.065, 2120 * pm, 1780 * pm, 0.018, {"brightness": 0.45}),
+        ]
+    elif style_key == "indignant":
+        notes = [
+            (0.070, 1480 * pm, 920 * pm, 0.018, {"fm_rate": 46, "fm_depth": 0.14 * fm_s, "ring_hz": 310, "ring_mix": rm * 1.6, "brightness": 0.70}),
+            (0.055, 1780 * pm, 1150 * pm, 0.016, {"fm_rate": 40, "fm_depth": 0.12 * fm_s, "ring_hz": 340, "ring_mix": rm * 1.5, "brightness": 0.68}),
+            (0.120, 880 * pm, 520 * pm, 0.022, {"fm_rate": 26, "fm_depth": 0.10 * fm_s, "chatter": 24, "brightness": 0.50}),
+        ]
+    elif style_key == "suspicious":
+        notes = [
+            (0.095, 780 * pm, 610 * pm, 0.032, {"ring_hz": 170, "ring_mix": rm * 1.3, "brightness": 0.30, "amp": 0.78}),
+            (0.125, 640 * pm, 940 * pm, 0.022, {"curve": 1.35, "fm_rate": 14, "fm_depth": 0.05 * fm_s, "brightness": 0.38, "amp": 0.80}),
+        ]
+    elif style_key == "sheepish":
+        notes = [
+            (0.080, 1180 * pm, 860 * pm, 0.028, {"brightness": 0.30, "amp": 0.72}),
+            (0.095, 820 * pm, 580 * pm, 0.026, {"fm_rate": 12, "fm_depth": 0.04 * fm_s, "brightness": 0.24, "amp": 0.68}),
+            (0.075, 620 * pm, 740 * pm, 0.020, {"brightness": 0.28, "amp": 0.62}),
+        ]
+    elif style_key == "grumble":
+        notes = [
+            (0.085, 680 * pm, 470 * pm, 0.020, {"fm_rate": 32, "fm_depth": 0.11 * fm_s, "ring_hz": 220, "ring_mix": rm * 1.8, "brightness": 0.45}),
+            (0.070, 560 * pm, 420 * pm, 0.025, {"fm_rate": 28, "fm_depth": 0.09 * fm_s, "ring_hz": 190, "ring_mix": rm * 1.6, "brightness": 0.40}),
+            (0.095, 760 * pm, 1340 * pm, 0.018, {"curve": 1.30, "brightness": 0.50}),
+        ]
+    elif style_key == "purr":
+        notes = [
+            (0.140, 440 * pm, 520 * pm, 0.022, {"fm_rate": 22, "fm_depth": 0.06 * fm_s, "chatter": 18, "brightness": 0.22, "amp": 0.62}),
+            (0.155, 510 * pm, 610 * pm, 0.020, {"fm_rate": 20, "fm_depth": 0.05 * fm_s, "chatter": 16, "brightness": 0.24, "amp": 0.58}),
+        ]
+    elif style_key == "greet":
+        notes = [
+            (0.060, 1020 * pm, 1480 * pm, 0.016, {"brightness": 0.52}),
+            (0.055, 1520 * pm, 1980 * pm, 0.016, {"ring_hz": 280, "ring_mix": rm, "brightness": 0.58}),
+            (0.065, 1720 * pm, 2380 * pm, 0.018, {"fm_rate": 30, "fm_depth": 0.08 * fm_s, "brightness": 0.62}),
+            (0.130, 1950 * pm, 2860 * pm, 0.020, {"fm_rate": 36, "fm_depth": 0.10 * fm_s, "chatter": 26, "brightness": 0.68}),
+        ]
+
+    samples: list[float] = [0.0] * int(0.012 * sr)
+    for dur_s, f0, f1, gap_s, opts in notes:
+        jitter = rng.uniform(0.96, 1.04)
+        samples.extend(_synth_syllable(sr, dur_s / spd, f0 * jitter, f1 * jitter, **opts))
+        samples.extend([0.0] * int((gap_s / spd) * sr))
+
+    peak = max((abs(x) for x in samples), default=1.0)
+    vol = max(0.0, min(1.0, float(volume)))
+    gain = 0.0 if vol <= 0.001 else min(0.95, vol ** 2.4)
+    scale = (gain / max(peak, 1e-6)) * 32767.0
+    pcm = array.array("h", (max(-32768, min(32767, int(round(x * scale)))) for x in samples))
+    if sys.byteorder != "little":
+        pcm.byteswap()
+
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(pcm.tobytes())
+    return buf.getvalue()
+
+
+def play_on_beni(wav_bytes: bytes) -> None:
+    player = Path("/md/bin/test_audio_file_player")
+    if not player.exists():
+        raise FileNotFoundError(f"{player} not found — run on Beni or pass --out <path.wav>")
+    fd, tmp_name = tempfile.mkstemp(prefix="beni_droid_", suffix=".wav", dir="/tmp")
+    tmp_path = Path(tmp_name)
+    try:
+        os.write(fd, wav_bytes)
+        os.close(fd)
+        env = dict(os.environ)
+        env["LD_LIBRARY_PATH"] = "/md/lib:/usr/hobot/lib"
+        subprocess.run([str(player), "play", "-p", str(tmp_path)], env=env, check=True)
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Synthesize & play Star Wars astromech voice SFX on Beni.")
+    ap.add_argument("style", nargs="?", default="affirmative", help="Utterance style (use --list to view)")
+    ap.add_argument("--persona", "-p", default="astromech", choices=tuple(PERSONA_PARAMS.keys()))
+    ap.add_argument("--volume", "-v", type=float, default=0.85, help="Volume 0.0..1.0 (default 0.85)")
+    ap.add_argument("--seed", type=int, default=None, help="Optional deterministic PRNG seed")
+    ap.add_argument("--out", "-o", type=Path, default=None, help="Write WAV to file instead of playing")
+    ap.add_argument("--list", action="store_true", help="List available styles and personas")
+    args = ap.parse_args()
+
+    if args.list:
+        print("Personas:", ", ".join(PERSONA_PARAMS))
+        print("Styles:  ", ", ".join(DROID_STYLES))
+        return 0
+
+    wav = synthesize_wav(args.style, persona=args.persona, volume=args.volume, seed=args.seed)
+    if args.out is not None:
+        args.out.write_bytes(wav)
+        print(f"Wrote {len(wav)} bytes -> {args.out}")
+    else:
+        play_on_beni(wav)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

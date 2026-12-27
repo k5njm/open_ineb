@@ -376,7 +376,8 @@ func (s *LedStore) DeleteCustom(name string) error {
 // LedController drives /cmd/led/ctrl_oneway live via md_busmon while holding a
 // single frame or playing an animation, and releases cleanly to let md_sys resume idle eyes.
 type LedController struct {
-	store *LedStore
+	store       *LedStore
+	frameSample func() []byte
 
 	mu          sync.Mutex
 	mode        string // "idle", "hold", "playing", "native"
@@ -386,7 +387,11 @@ type LedController struct {
 	playLoop    bool
 	playIdx     int
 	playNextAt  time.Time
-	brightness  float64
+	brightness  float64 // manual brightness 0.0..1.0
+	autoDim     bool
+	emaLuma     float64
+	hasLuma     bool
+	autoTarget  float64
 	seq         uint32
 	proc        *exec.Cmd
 	stdin       io.WriteCloser
@@ -399,10 +404,67 @@ func NewLedController(store *LedStore) *LedController {
 		store:      store,
 		mode:       "idle",
 		brightness: 1.0,
+		autoTarget: 0.55,
 		stopCh:     make(chan struct{}),
 	}
 	go lc.loop()
+	go lc.autoDimLoop()
 	return lc
+}
+
+func (lc *LedController) SetFrameSampler(fn func() []byte) {
+	lc.mu.Lock()
+	lc.frameSample = fn
+	lc.mu.Unlock()
+}
+
+func (lc *LedController) effectiveBrightnessLocked() float64 {
+	if lc.autoDim && lc.hasLuma {
+		return clampF64(lc.autoTarget, 0.0, 1.0)
+	}
+	return clampF64(lc.brightness, 0.0, 1.0)
+}
+
+func (lc *LedController) sampleRoomLightOnce() {
+	lc.mu.Lock()
+	fn := lc.frameSample
+	lc.mu.Unlock()
+	if fn == nil {
+		return
+	}
+	jpg := fn()
+	luma, ok := MeasureRoomLuma(jpg)
+	if !ok {
+		return
+	}
+	lc.mu.Lock()
+	if !lc.hasLuma {
+		lc.emaLuma = luma
+		lc.hasLuma = true
+	} else {
+		lc.emaLuma = 0.75*lc.emaLuma + 0.25*luma
+	}
+	lc.autoTarget = LumaToEyeBrightness(lc.emaLuma)
+	lc.mu.Unlock()
+}
+
+func (lc *LedController) autoDimLoop() {
+	tick := time.NewTicker(2500 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		select {
+		case <-lc.stopCh:
+			return
+		case <-tick.C:
+			lc.mu.Lock()
+			enabled := lc.autoDim
+			lc.mu.Unlock()
+			if !enabled {
+				continue
+			}
+			lc.sampleRoomLightOnce()
+		}
+	}
 }
 
 func (lc *LedController) Stop() {
@@ -478,9 +540,10 @@ func (lc *LedController) sendFrameLocked(leds [14]uint32) {
 		log.Printf("[leds] md_busmon publish unavailable: %v", err)
 		return
 	}
+	eff := lc.effectiveBrightnessLocked()
 	var scaled [14]uint32
 	for i := 0; i < ledPixelCount; i++ {
-		scaled[i] = scaleRGBW(leds[i], lc.brightness)
+		scaled[i] = scaleRGBW(leds[i], eff)
 	}
 	lc.seq++
 	pkt := BuildLedCtrlPacket(lc.seq, uint64(time.Now().UnixNano()), scaled)
@@ -556,17 +619,97 @@ func (lc *LedController) loop() {
 
 // ---- HTTP Handlers ---------------------------------------------------------
 
+func (lc *LedController) statusMapLocked() map[string]any {
+	var roomLuma any
+	if lc.hasLuma {
+		roomLuma = roundN(lc.emaLuma, 1)
+	}
+	return map[string]any{
+		"mode":                   lc.mode,
+		"active_name":            lc.activeName,
+		"leds":                   lc.curLEDs,
+		"play_idx":               lc.playIdx,
+		"play_total":             len(lc.playFrames),
+		"loop":                   lc.playLoop,
+		"brightness":             roundN(lc.brightness, 3),
+		"manual_brightness":      roundN(lc.brightness, 3),
+		"auto_dim":               lc.autoDim,
+		"effective_brightness":   roundN(lc.effectiveBrightnessLocked(), 3),
+		"auto_target_brightness": roundN(lc.autoTarget, 3),
+		"room_luma":              roomLuma,
+		"room_light":             LumaLabel(lc.emaLuma, lc.hasLuma),
+	}
+}
+
 func (lc *LedController) HandleStatus(w http.ResponseWriter, r *http.Request) {
 	lc.mu.Lock()
-	st := map[string]any{
-		"mode":        lc.mode,
-		"active_name": lc.activeName,
-		"leds":        lc.curLEDs,
-		"play_idx":    lc.playIdx,
-		"play_total":  len(lc.playFrames),
-		"loop":        lc.playLoop,
-		"brightness":  lc.brightness,
+	st := lc.statusMapLocked()
+	lc.mu.Unlock()
+	writeJSON(w, st)
+}
+
+// HandleBrightness updates manual brightness (0..1) and/or toggles automatic room-light
+// eye dimming. When idle, enabling auto-dim or dimming below 100% automatically scales
+// led_daily.csv via /cmd/led/ctrl_oneway so dimming takes effect immediately on idle eyes.
+func (lc *LedController) HandleBrightness(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "POST required", http.StatusMethodNotAllowed)
+		return
 	}
+	var body struct {
+		Brightness *float64 `json:"brightness,omitempty"`
+		AutoDim    *bool    `json:"auto_dim,omitempty"`
+		ApplyIdle  *bool    `json:"apply_idle,omitempty"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+
+	needSample := false
+	lc.mu.Lock()
+	if body.Brightness != nil {
+		lc.brightness = clampF64(*body.Brightness, 0.0, 1.0)
+		if body.AutoDim == nil {
+			lc.autoDim = false
+		}
+	}
+	if body.AutoDim != nil {
+		lc.autoDim = *body.AutoDim
+		if lc.autoDim {
+			needSample = true
+		}
+	}
+	lc.mu.Unlock()
+
+	if needSample {
+		lc.sampleRoomLightOnce()
+	}
+
+	applyIdle := true
+	if body.ApplyIdle != nil {
+		applyIdle = *body.ApplyIdle
+	}
+	lc.mu.Lock()
+	if applyIdle {
+		eff := lc.effectiveBrightnessLocked()
+		if (lc.mode == "idle" || lc.mode == "native") && (lc.autoDim || eff < 0.995) {
+			if frames, _, _, err := lc.store.Load("led_daily.csv"); err == nil && len(frames) > 0 {
+				lc.playFrames = frames
+				lc.playLoop = true
+				lc.playIdx = 0
+				lc.playNextAt = time.Time{}
+				lc.activeName = "led_daily.csv (dimmed)"
+				lc.mode = "playing"
+			}
+		} else if !lc.autoDim && eff >= 0.995 && lc.activeName == "led_daily.csv (dimmed)" {
+			lc.mode = "idle"
+			lc.activeName = ""
+			lc.playFrames = nil
+			lc.stopProcLocked()
+		}
+	}
+	st := lc.statusMapLocked()
 	lc.mu.Unlock()
 	writeJSON(w, st)
 }
@@ -861,6 +1004,7 @@ func (lc *LedController) HandleStop(w http.ResponseWriter, r *http.Request) {
 	}
 	lc.mu.Lock()
 	wasNative := lc.mode == "native"
+	lc.autoDim = false
 	lc.mode = "idle"
 	lc.activeName = ""
 	lc.playFrames = nil

@@ -739,8 +739,10 @@ type CtrlCmdInput struct {
 	Height      float32 `json:"height"`
 	PitchAngle  float32 `json:"pitch_angle"`
 	RollAngle   float32 `json:"roll_angle"`
-	LocoProfile uint8   `json:"loco_profile"`
+	LocoProfile uint8   `json:"loco_profile"` // b54..55 max_speed: 0=soft, 1=standard, 2=sport
+	NavFlag     uint8   `json:"nav_flag"`     // b56..57 nav_flag:  0=off, 1=obstacle_avoidance, 2=auto_jump
 	ActionTrig  uint8   `json:"action_trigger"`
+	JumpMode    uint8   `json:"jump_mode"` // b62: 1=standing long jump (<0.1 m/s), 0=normal jump
 	TargetState uint8   `json:"target_state"`
 	PauseFlag   bool    `json:"pause_flag"`
 	JumpHeight  float32 `json:"jump_height"`
@@ -769,8 +771,8 @@ func clampF64(v, lo, hi float64) float64 {
 	return v
 }
 
-// PackRcJoystickWord packs Web RC inputs into the exact 64-bit /cmd/rc/joystick bitfield
-// decoded by md_function_v2 (verified from live blackbox captures and md_function_v2 disassembly):
+// PackRcJoystickWord packs Web RC inputs into the official Beni-SDK 64-bit /cmd/rc/joystick
+// bitfield decoded by md_function_v2 (verified from Mondo-Robotics/Beni-SDK + live captures):
 //
 //	[0..10]  ch0 forward     (0..2000, center 1000; >1000 forward)
 //	[11..21] ch1 yaw         (0..2000, center 1000; <1000 left/+yaw, >1000 right/-yaw)
@@ -778,12 +780,13 @@ func clampF64(v, lo, hi float64) float64 {
 //	[33..38] ch3 pitch       (0..62,   center 31)
 //	[39..44] ch4 roll        (0..62,   center 31)
 //	[45..49] ch5 height      (0..31,   stock standing mid=16)
-//	[50]     jump_trigger    (rising-edge 1)
+//	[50]     jump_cmd        (hold 10 frames @ 50Hz; 0.42s cooldown)
 //	[51..53] nav_level       (0)
-//	[54..55] gear            (0=Slow, 1=Normal, 2=Sport)
-//	[56..57] jump_mode       (0)
+//	[54..55] max_speed       (0=soft, 1=standard, 2=sport)
+//	[56..57] nav_flag        (0=off, 1=obstacle_avoidance, 2=auto_jump)
 //	[58]     ispause         (1=paused/estop)
 //	[59]     islock          (0=Stand/Active, 1=Sit/Release)
+//	[62]     jump_mode       (1=standing long jump when speed < 0.1 m/s)
 func PackRcJoystickWord(c CtrlCmdInput) uint64 {
 	ch0 := uint64(math.Round(1000.0 + clampF64(float64(c.VelX), -1.0, 1.0)*1000.0))
 	ch1 := uint64(math.Round(1000.0 - clampF64(float64(c.YawRate), -1.0, 1.0)*1000.0))
@@ -797,9 +800,13 @@ func PackRcJoystickWord(c CtrlCmdInput) uint64 {
 	}
 	ch5 := uint64(math.Round(hNorm * 31.0))
 
-	gear := uint64(c.LocoProfile)
-	if gear > 2 {
-		gear = 2
+	maxSpeed := uint64(c.LocoProfile)
+	if maxSpeed > 2 {
+		maxSpeed = 2
+	}
+	navFlag := uint64(c.NavFlag)
+	if navFlag > 2 {
+		navFlag = 2
 	}
 
 	var w uint64
@@ -812,12 +819,16 @@ func PackRcJoystickWord(c CtrlCmdInput) uint64 {
 	if c.ActionTrig != 0 {
 		w |= 1 << 50
 	}
-	w |= (gear & 0x3) << 54
+	w |= (maxSpeed & 0x3) << 54
+	w |= (navFlag & 0x3) << 56
 	if c.PauseFlag {
 		w |= 1 << 58
 	}
 	if c.TargetState == 0 {
 		w |= 1 << 59 // islock=1 -> Sit / Release
+	}
+	if c.JumpMode != 0 {
+		w |= 1 << 62 // jump_mode=1 -> standing long jump (<0.1 m/s)
 	}
 	return w
 }

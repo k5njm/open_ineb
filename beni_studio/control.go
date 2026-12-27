@@ -12,19 +12,26 @@ import (
 	"time"
 )
 
-// RemoteController publishes 56-byte /cmd/rc/joystick packets via Beni's native
-// md_busmon publisher while engaged, with a strict 350 ms server-side deadman watchdog.
-// Routing through /cmd/rc/joystick lets md_function_v2 remain the single arbitrated
-// producer of /cmd/control/ctrl_cmd (zero controller fighting or twitching).
+const (
+	sdkJumpHoldFrames = 10                     // Official Beni-SDK: hold jump_cmd 10 frames @ 50Hz (clear on frame 11)
+	sdkJumpCooldown   = 420 * time.Millisecond // Official Beni-SDK: 0.42s jump cooldown
+)
+
+// RemoteController publishes 56-byte /cmd/rc/joystick packets at 50 Hz via Beni's native
+// md_busmon publisher while engaged, with a strict 350 ms server-side deadman watchdog
+// and official Beni-SDK 10-frame jump hold / 0.42s jump cooldown semantics.
 type RemoteController struct {
-	mu       sync.Mutex
-	engaged  bool
-	lastBeat time.Time
-	curCmd   CtrlCmdInput
-	seq      uint32
-	proc     *exec.Cmd
-	stdin    io.WriteCloser
-	stopCh   chan struct{}
+	mu                sync.Mutex
+	engaged           bool
+	lastBeat          time.Time
+	curCmd            CtrlCmdInput
+	jumpHoldLeft      int
+	jumpHoldMode      uint8
+	jumpCooldownUntil time.Time
+	seq               uint32
+	proc              *exec.Cmd
+	stdin             io.WriteCloser
+	stopCh            chan struct{}
 }
 
 func NewRemoteController() *RemoteController {
@@ -98,8 +105,41 @@ func (rc *RemoteController) sendOnceLocked(c CtrlCmdInput) {
 	}
 }
 
+// stepJumpLocked computes the effective jump_cmd (bit 50) & jump_mode (bit 62) for one 50 Hz frame,
+// enforcing the official Beni-SDK 10-frame hold and 0.42s cooldown (and <0.1 m/s for standing long jump).
+func (rc *RemoteController) stepJumpLocked(now time.Time, cmd *CtrlCmdInput) {
+	if rc.jumpHoldLeft > 0 {
+		cmd.ActionTrig = 1
+		cmd.JumpMode = rc.jumpHoldMode
+		if rc.jumpHoldMode != 0 {
+			// Standing long jump requires actual & desired speed < 0.1 m/s
+			cmd.VelX = 0
+			cmd.VelY = 0
+			cmd.YawRate = 0
+		}
+		rc.jumpHoldLeft--
+	} else {
+		cmd.ActionTrig = 0
+		cmd.JumpMode = 0
+	}
+}
+
+func (rc *RemoteController) triggerJumpLocked(now time.Time, mode uint8) bool {
+	if rc.jumpHoldLeft > 0 || now.Before(rc.jumpCooldownUntil) {
+		return false
+	}
+	rc.jumpHoldLeft = sdkJumpHoldFrames
+	if mode != 0 {
+		rc.jumpHoldMode = 1
+	} else {
+		rc.jumpHoldMode = 0
+	}
+	rc.jumpCooldownUntil = now.Add(sdkJumpCooldown)
+	return true
+}
+
 func (rc *RemoteController) loop() {
-	tick := time.NewTicker(40 * time.Millisecond) // 25 Hz control heartbeat when engaged
+	tick := time.NewTicker(20 * time.Millisecond) // 50 Hz official Beni-SDK control cadence
 	defer tick.Stop()
 	for {
 		select {
@@ -117,13 +157,10 @@ func (rc *RemoteController) loop() {
 				cmd.VelX = 0
 				cmd.VelY = 0
 				cmd.YawRate = 0
-				cmd.ActionTrig = 0
+				rc.jumpHoldLeft = 0
 			}
+			rc.stepJumpLocked(now, &cmd)
 			rc.sendOnceLocked(cmd)
-			// One-shot triggers (jump) auto-clear after sending
-			if rc.curCmd.ActionTrig != 0 {
-				rc.curCmd.ActionTrig = 0
-			}
 			rc.mu.Unlock()
 		}
 	}
@@ -193,17 +230,34 @@ func (rc *RemoteController) HandleCmd(w http.ResponseWriter, r *http.Request) {
 	if c.Height > 0.55 {
 		c.Height = 0.55
 	}
+	if c.LocoProfile > 2 {
+		c.LocoProfile = 2
+	}
+	if c.NavFlag > 2 {
+		c.NavFlag = 2
+	}
 
+	now := time.Now()
 	rc.mu.Lock()
+	wantJump := c.ActionTrig != 0
+	wantJumpMode := c.JumpMode
+	c.ActionTrig = 0
+	c.JumpMode = 0
 	rc.curCmd = c
-	rc.lastBeat = time.Now()
+	rc.lastBeat = now
+	jumpAccepted := false
+	if wantJump {
+		jumpAccepted = rc.triggerJumpLocked(now, wantJumpMode)
+	}
 	engaged := rc.engaged
 	rc.mu.Unlock()
-	writeJSON(w, map[string]any{"ok": true, "engaged": engaged})
+	writeJSON(w, map[string]any{"ok": true, "engaged": engaged, "jump_accepted": jumpAccepted})
 }
 
 func (rc *RemoteController) HandleEStop(w http.ResponseWriter, r *http.Request) {
 	rc.mu.Lock()
+	rc.jumpHoldLeft = 0
+	rc.jumpHoldMode = 0
 	rc.curCmd = CtrlCmdInput{Height: 0.11, LocoProfile: 1, TargetState: 0, PauseFlag: true}
 	for i := 0; i < 3; i++ {
 		rc.sendOnceLocked(rc.curCmd)

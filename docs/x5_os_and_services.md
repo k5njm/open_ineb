@@ -10,7 +10,7 @@ Findings from inspecting `system.img` and `mondo.img` from the `0300` (`X5`) fir
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | `system_a/b` | `/` | ext4 | `ro` (`dm-verity`) | **Yes** (`vbmeta.img`) | Base Linux 6.1.83 rootfs, BusyBox/SysV init, `sshd`, `adbd`, `ota_tool` |
 | `hbre_a/b` | `/usr/hobot` | ext4 | `ro,noatime` | No | Horizon Robotics BPU runtime & libraries |
-| `mondo_a/b` | `/md` | ext4 | `rw` (`e2fsck` on boot) | **No** | All Mondo robotics daemons (`/md/bin`), configs (`/md/etc`), libs, AI models |
+| `mondo_a/b` | `/md` | ext4 / ext2 | `rw` (`V26.10.28.04`) → **`ro` `shared_blocks` `dm-verity` (`V26.11.11.01+`)** | **`V26.11+` Yes** (pinned in `system.img:/etc/lz100-mondo-verity.conf`) | All Mondo robotics daemons (`/md/bin`), configs (`/md/etc`), libs, AI models |
 | `private` | `/private` | ext4 | `rw` (`e2fsck` on boot) | No | **Critical — never wipe!** Device SN tree (`lz100_sn_tree.json`), factory calibration, certs, `version.toml` |
 | `blackbox` | `/blackbox` | ext4 | `rw` (auto-reformatted on err) | No | Runtime logs, OTA staging (`/blackbox/firmware`), RL rollouts (`/blackbox/real_rl_spool`) |
 | `internal` | `/mnt/internal` | exFAT | `rw` | No | User media storage (~17 GB) |
@@ -24,10 +24,15 @@ Findings from inspecting `system.img` and `mondo.img` from the `0300` (`X5`) fir
    - `S50telnet` is disabled (`exit 0`).
    - `sshd` (`/usr/sbin/sshd`) is installed with `PermitRootLogin yes`, `PasswordAuthentication yes`, `AuthorizedKeysFile .ssh/authorized_keys`.
    - However, `S50sshd` checks `[ -f /md/etc/authorized_debug_profile ]`. Because `/md/etc/authorized_debug_profile` exists (contents: `auth_only_service`), `S50sshd` leaves `sshd` closed at boot and delegates debug access to `md_sys` / `md_debug_authd`.
-2. **`S65mountall`:** Runs `e2fsck` on `private` and `mondo`, then mounts `/usr/hobot`, `/md`, `/private`, `/blackbox`.
+2. **`S65mountall` / `S66format_internal`:** Runs `e2fsck` on `private` and `mondo`, mounts `/usr/hobot`, `/md`, `/private`, `/blackbox`, and checks `/mnt/internal` exFAT writability (`S66format_internal` refuses to auto-format blank `internal` storage when `MONDO_AVB=1` on `V26.11+`).
 3. **`S99md_adb_guard.sh`:** Prepares USB configfs (`libcomposite`) for `md_sys`. Like `S50sshd`, legacy fallback ADB recovery is disabled when `/md/etc/authorized_debug_profile` is present.
-4. **`S99md_app_startup.sh`:** Uses `/usr/bin/mdctl.sh` in `parallel` mode to launch all 18 services listed in `/etc/init.d/md_app_autostart.conf`.
-5. **`S99ota_update_check.sh`:** Runs `/usr/hobot/bin/ota_tool -b` in the background to mark the current A/B slot as booted successfully in `misc`.
+4. **`S99md_app_startup.sh`:** Uses `/usr/bin/mdctl.sh` in `parallel` mode to launch all services listed in `/etc/init.d/md_app_autostart.conf`.
+5. **`S99ota_update_check.sh`:** On `V26.10.28.04`, runs `/usr/hobot/bin/ota_tool -b` unconditionally on boot (disabling automatic U-Boot rollback). On `V26.11.11.01+`, gates confirmation on `lz100-mondo-check` and `/run/lz100-mondo-apps-ready`.
+
+### Built-In Software Factory Reset (`md_factory_reset`)
+- Triggered over Zenoh on `/cmd/system/factory_reset_req` → `/md/bin/md_factory_reset` → `md_sys --factory-reset-data` (crash-resumable via `/private/factory-reset/pending`, pulses GPIO `467` `EXT_RST` to reset A350).
+- **Wipes:** `/mnt/internal`, `/blackbox/{log,analytics}`, `/private/bt_authorized_devices.txt`, `/private/{,md_open/}transport-security`, OP-TEE `xkm_lifecycle_factory_reset`, and atomically rebuilds `/private/param_center/param.db`.
+- **Preserves:** External microSD card, `/private/lz100_sn_tree.json`, `/private/uwb/cali_result.json`, and whitelisted activation/odometer records.
 
 ---
 
@@ -53,12 +58,11 @@ Findings from inspecting `system.img` and `mondo.img` from the `0300` (`X5`) fir
 ## 4. Networking & USB-C Gadget Config
 
 - **Wi-Fi AP (`wlan1`, `/md/etc/dnsmasq.conf`):** `192.168.7.1/24` (DHCP `192.168.7.2`–`254`)
-- **USB-C Gadget (`35300000.usb`, `/md/etc/md_usb_gadget.json`):**
-  - VID/PID on `LZ110` (`board_id=0x3001`): `0x3a29:0x0010` (`Mondo BeniLite ADB MSD RNDIS (USB2.0)`)
-  - **RNDIS (`usb0`):** `192.168.123.1/24` (DHCP `192.168.123.2`)
-  - **MSD:** Exports `/dev/block/platform/by-name/internal` and `/dev/mmcblk1p1` (microSD)
-  - **ADB:** `/usr/bin/adbd` (gated by `md_sys` when `/md/etc/authorized_debug_profile` exists)
-- **Secondary USB (`35100000.usb`):** `0x3a29:0x0021`, bulk transport (`/md/bin/md_usb_device`).
+- **External USB-C Gadget (`35300000.usb`, `/md/etc/md_usb_gadget.json`):**
+  - Default dev profile: `0x3a29:0x0010` (`Mondo BeniLite ADB MSD RNDIS (USB2.0)`, `usb0` `192.168.123.1/24` + MSD + ADB).
+  - Retail profile (`/md/etc/authorized_debug_profile` = `auth_only_service`): `0x3a29:0x0013` (**"Beni AfterSales Auth"** `ffs.debug_auth` + MSD); `md_debug_authd` verifies OP-TEE KMC device-bound JWS leases (`xkm_debug_auth_ca_*`) before exposing `ffs.adb`.
+  - **MSD:** Exports `/dev/block/platform/by-name/internal` and `/dev/mmcblk1p1` (microSD).
+- **Internal A3 USB 3.0 Host (`35100000.usb`):** Separate DWC3 controller wired internally to the A350 camera SoC (`3902:781b` / `0x3a29:0x0021`), managed by `/etc/init.d/S98usb_host` → `/md/bin/md_usbd` (MUTP host transport + NFS/xchip link; does not share the external USB-C port).
 
 ---
 
