@@ -92,6 +92,10 @@ class TestDanceSim(unittest.TestCase):
                 up = json.loads(urllib.request.urlopen(req).read())
                 self.assertEqual(up["frame_count"], 20)
 
+                # GET /api/assets
+                assets = json.loads(urllib.request.urlopen(f"{base}/api/assets").read())
+                self.assertIn("available", assets)
+
                 # POST & GET /api/live (Tier 2 SIL hook)
                 live_req = urllib.request.Request(
                     f"{base}/api/live",

@@ -127,6 +127,7 @@
       <button class="tab" data-mode="sil">SIL Live (/api/live)</button>
     </div>
     <div class="spacer"></div>
+    <select id="skin-select" title="Official Beni colorway (Mondo-Robotics/open-beni)" style="display:none;"></select>
     <select id="motion-select" title="Select .mba motion"></select>
     <label class="btn" title="Load local .mba file">
       Load .mba <input id="mba-file-input" type="file" accept=".mba" hidden />
@@ -234,6 +235,7 @@
 <script type="module">
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { OBJLoader } from 'three/addons/loaders/OBJLoader.js';
 
 // ============================================================================
 // 1. SK6812 RGBW Color Helpers & 2-3-2 Hex Eye Geometry
@@ -539,6 +541,186 @@ function updateLeg(leg, wheelPos, hipPos) {
 }
 
 // ============================================================================
+// Build Official Open-Beni URDF Rig (loaded when /api/assets is available)
+// ============================================================================
+const URDF_WHEEL_R = 0.038;
+const URDF_L1 = 0.070;
+const URDF_L2 = 0.075;
+
+let useUrdfRig = false;
+let urdfMaterial = null;
+let urdfLedMeshes = [];
+let urdfEyeLight = null;
+const urdfRig = {
+  root: null,       // Three.js Y-up root
+  base: null,       // URDF Z-up/+X-fwd base_link
+  headYaw: null,
+  headPitch: null,
+  L1: null, L2: null, LW: null,
+  R1: null, R2: null, RW: null,
+};
+
+function solveLegIK(dropZ) {
+  // Exact 2-link analytical IK for URDF L1=0.070, L2=0.075, wheel directly under hip
+  const d = Math.max(0.044, Math.min(0.138, dropZ));
+  const sinQ2 = Math.max(-0.65, Math.min(0.92, (URDF_L1 * URDF_L1 + URDF_L2 * URDF_L2 - d * d) / (2 * URDF_L1 * URDF_L2)));
+  const q2 = Math.asin(sinQ2);
+  const q1 = Math.atan2(URDF_L1 - URDF_L2 * Math.sin(q2), URDF_L2 * Math.cos(q2));
+  return { q1, q2 };
+}
+
+function attachUrdfVisual(parent, meshObj, xyz, rpy) {
+  const holder = new THREE.Group();
+  holder.position.set(xyz[0], xyz[1], xyz[2]);
+  // URDF rpy is extrinsic XYZ == intrinsic ZYX
+  holder.rotation.set(rpy[0], rpy[1], rpy[2], 'ZYX');
+  meshObj.traverse((child) => {
+    if (child.isMesh) {
+      child.material = urdfMaterial;
+      child.castShadow = true;
+      child.receiveShadow = true;
+    }
+  });
+  holder.add(meshObj);
+  parent.add(holder);
+}
+
+async function tryLoadOpenBeniAssets() {
+  try {
+    const res = await fetch('/api/assets');
+    const info = await res.json();
+    if (!info.available) return false;
+
+    const skinSelect = document.getElementById('skin-select');
+    skinSelect.innerHTML = '';
+    for (const sk of info.skins) {
+      const opt = document.createElement('option');
+      opt.value = sk.file;
+      opt.textContent = `Skin: ${sk.label}`;
+      if (sk.file === info.default_skin) opt.selected = true;
+      skinSelect.appendChild(opt);
+    }
+    skinSelect.style.display = '';
+
+    const texLoader = new THREE.TextureLoader();
+    const loadTex = (url, isColor = false) =>
+      new Promise((resolve) => {
+        texLoader.load(url, (t) => {
+          if (isColor) t.colorSpace = THREE.SRGBColorSpace;
+          resolve(t);
+        }, undefined, () => resolve(null));
+      });
+
+    const [albedo, normalMap, ormMap, emissiveMap] = await Promise.all([
+      loadTex(`/assets/textures/${info.default_skin}`, true),
+      loadTex('/assets/textures/tex_beni_normal.png', false),
+      loadTex('/assets/textures/tex_beni_orm.png', false),
+      loadTex('/assets/textures/tex_beni_emissive.png', true),
+    ]);
+
+    urdfMaterial = new THREE.MeshStandardMaterial({
+      map: albedo,
+      normalMap,
+      roughnessMap: ormMap,
+      metalnessMap: ormMap,
+      aoMap: ormMap,
+      emissiveMap,
+      emissive: new THREE.Color(0x222222),
+      emissiveIntensity: 0.35,
+      roughness: 0.9,
+      metalness: 0.45,
+    });
+
+    skinSelect.addEventListener('change', async () => {
+      const t = await loadTex(`/assets/textures/${skinSelect.value}`, true);
+      if (t && urdfMaterial) {
+        urdfMaterial.map = t;
+        urdfMaterial.needsUpdate = true;
+      }
+    });
+
+    const objLoader = new OBJLoader();
+    const loadObj = (name) =>
+      new Promise((resolve, reject) => {
+        objLoader.load(`/assets/meshes/${name}`, resolve, undefined, reject);
+      });
+
+    const [mBase, mHead, mL1, mL2, mLW, mR1, mR2, mRW] = await Promise.all([
+      loadObj('VIS_base_link_00_BASE_VIS.obj'),
+      loadObj('VIS_head_00_HEAD_VIS.obj'),
+      loadObj('VIS_L1_Link_00_L1_VIS.obj'),
+      loadObj('VIS_L2_Link_00_L1_VIS.obj'),
+      loadObj('VIS_LW_Link_00_LW_VIS.obj'),
+      loadObj('VIS_R1_Link_00_R1_VIS.obj'),
+      loadObj('VIS_R2_Link_00_R2_VIS.obj'),
+      loadObj('VIS_RW_Link_00_RW_VIS.obj'),
+    ]);
+
+    // Build URDF kinematic tree: root converts URDF (Z-up, +X-fwd, +Y-left) -> Three.js (Y-up, +Z-fwd, +X-left)
+    const root = new THREE.Group();
+    const zUpFrame = new THREE.Group();
+    zUpFrame.rotation.set(-Math.PI / 2, 0, -Math.PI / 2, 'XYZ');
+    root.add(zUpFrame);
+
+    const base = new THREE.Group();
+    zUpFrame.add(base);
+    attachUrdfVisual(base, mBase, [0, 0, -0.11], [Math.PI / 2, 0, 0]);
+
+    const headYaw = new THREE.Group();
+    base.add(headYaw);
+    const headPitch = new THREE.Group();
+    headPitch.position.set(0, 0, 0.0369);
+    headYaw.add(headPitch);
+    attachUrdfVisual(headPitch, mHead, [0, 0, -0.1469], [Math.PI / 2, 0, 0]);
+
+    // 14 SK6812 RGBW hex eye LEDs on the official head visor (URDF head frame: X=+0.0525, Y=+-0.031, Z=+0.036)
+    const uLedGeo = new THREE.SphereGeometry(0.0033, 12, 12);
+    urdfLedMeshes = [];
+    for (let idx = 0; idx < 14; idx++) {
+      const isRightViewer = idx >= 7;
+      const [lx, ly] = EYE_LOCAL_2D[idx % 7];
+      // Looking at Beni from +X toward -X: viewer's left is -Y, viewer's right is +Y
+      const eyeCenterY = isRightViewer ? +0.031 : -0.031;
+      const mat = new THREE.MeshStandardMaterial({
+        color: 0x111111, emissive: 0x000000, emissiveIntensity: 2.5, roughness: 0.15,
+      });
+      const lm = new THREE.Mesh(uLedGeo, mat);
+      lm.position.set(0.0522, eyeCenterY + lx * 0.0105, 0.0355 + ly * 0.0105);
+      headPitch.add(lm);
+      urdfLedMeshes.push(lm);
+    }
+    urdfEyeLight = new THREE.PointLight(0xffdfb0, 0.18, 0.45);
+    urdfEyeLight.position.set(0.095, 0, 0.036);
+    headPitch.add(urdfEyeLight);
+
+    // Left leg chain (URDF +Y side)
+    const L1 = new THREE.Group(); L1.position.set(0, 0.048, 0); base.add(L1);
+    attachUrdfVisual(L1, mL1, [-0.0325072227328, -0.048, -0.105087013804], [Math.PI / 2, 0.3, 0]);
+    const L2 = new THREE.Group(); L2.position.set(-0.07, 0.024, 0); L1.add(L2);
+    attachUrdfVisual(L2, mL2, [-0.0174783906666, -0.072, -0.110197525731], [Math.PI / 2, 0.8, 0]);
+    const LW = new THREE.Group(); LW.position.set(0, 0.008, -0.075); L2.add(LW);
+    attachUrdfVisual(LW, mLW, [-0.0174783906667, -0.08, -0.0351975257305], [Math.PI / 2, 0.8, 0]);
+
+    // Right leg chain (URDF -Y side)
+    const R1 = new THREE.Group(); R1.position.set(0, -0.048, 0); base.add(R1);
+    attachUrdfVisual(R1, mR1, [-0.0325072227328, 0.048, -0.105087013804], [Math.PI / 2, 0.3, 0]);
+    const R2 = new THREE.Group(); R2.position.set(-0.07, -0.024, 0); R1.add(R2);
+    attachUrdfVisual(R2, mR2, [-0.0174783906666, 0.072, -0.110197525731], [Math.PI / 2, 0.8, 0]);
+    const RW = new THREE.Group(); RW.position.set(0, -0.008, -0.075); R2.add(RW);
+    attachUrdfVisual(RW, mRW, [-0.0174783906667, 0.08, -0.0351975257305], [Math.PI / 2, 0.8, 0]);
+
+    Object.assign(urdfRig, { root, base, headYaw, headPitch, L1, L2, LW, R1, R2, RW });
+    scene.add(root);
+    beniRoot.visible = false;
+    useUrdfRig = true;
+    return true;
+  } catch (err) {
+    console.warn('Falling back to procedural Beni rig:', err);
+    return false;
+  }
+}
+
+// ============================================================================
 // 3. Simulator State & Kinematics
 // ============================================================================
 let mode = 'mba'; // 'mba' | 'manual' | 'sil'
@@ -560,48 +742,75 @@ const btnPlay = document.getElementById('btn-play');
 const motionSelect = document.getElementById('motion-select');
 
 function applyRobotPose({ height = 16, roll = 0, gimbal_pitch = 0, gimbal_yaw = 0, heading = 0, jump_h = 0, leds = null }) {
-  // Height 0..31 -> torso center height above ground 0.11m .. 0.25m
-  const torsoY = 0.105 + (Math.max(0, Math.min(31, height)) / 31.0) * 0.135 + jump_h;
-  beniRoot.position.set(posX, 0, posZ);
-  beniRoot.rotation.y = -heading; // +heading = Beni turns to his right (CW from above)
-
   // Update floor compass arrow
   const dir = new THREE.Vector3(Math.sin(-heading), 0, Math.cos(-heading));
   curArrow.setDirection(dir.normalize());
 
-  // Torso roll: positive roll tilts right
-  torsoGroup.position.set(0, torsoY, 0);
-  torsoGroup.rotation.z = -roll * 0.65;
+  if (useUrdfRig) {
+    // Official Open-Beni URDF rig (base_z in 0.085m .. 0.170m, neutral height=16 -> 0.118m)
+    const baseZ = 0.084 + (Math.max(0, Math.min(31, height)) / 31.0) * 0.082 + jump_h;
+    const rollRad = roll * 0.42;
+    urdfRig.root.position.set(posX, 0, posZ);
+    urdfRig.root.rotation.y = -heading;
 
-  // Gimbal head pan & tilt
-  gimbalYawGroup.rotation.y = -gimbal_yaw * 1.35;
-  gimbalPitchGroup.rotation.x = -gimbal_pitch * 0.75;
+    urdfRig.base.position.set(0, 0, baseZ);
+    urdfRig.base.rotation.set(rollRad, 0, 0, 'XYZ');
 
-  // Update 2-link legs so wheels stay planted on counter
-  const hipL = new THREE.Vector3( 0.068, -0.012, 0).applyEuler(torsoGroup.rotation).add(torsoGroup.position);
-  const hipR = new THREE.Vector3(-0.068, -0.012, 0).applyEuler(torsoGroup.rotation).add(torsoGroup.position);
-  wheelL.position.set( TRACK_HALF, WHEEL_R + jump_h, 0);
-  wheelR.position.set(-TRACK_HALF, WHEEL_R + jump_h, 0);
-  wheelL.rotation.x = wheelAngleL;
-  wheelR.rotation.x = wheelAngleR;
-  updateLeg(legL, wheelL.position, hipL);
-  updateLeg(legR, wheelR.position, hipR);
+    // Differential 2-link leg IK so both wheels stay planted on the counter during roll!
+    const halfTrack = 0.080;
+    const dropL = (baseZ - jump_h) + halfTrack * Math.sin(rollRad) - URDF_WHEEL_R;
+    const dropR = (baseZ - jump_h) - halfTrack * Math.sin(rollRad) - URDF_WHEEL_R;
+    const ikL = solveLegIK(dropL);
+    const ikR = solveLegIK(dropR);
+    urdfRig.L1.rotation.y = -ikL.q1;
+    urdfRig.L2.rotation.y = -ikL.q2;
+    urdfRig.LW.rotation.y = -wheelAngleL;
+    urdfRig.R1.rotation.y = -ikR.q1;
+    urdfRig.R2.rotation.y = -ikR.q2;
+    urdfRig.RW.rotation.y = -wheelAngleR;
 
-  // Update 14 RGBW LEDs (3D + 2D SVG)
+    // Head gimbal yaw (around URDF +Z) & pitch (around URDF +Y)
+    urdfRig.headYaw.rotation.z = -gimbal_yaw * 1.35;
+    urdfRig.headPitch.rotation.y = -gimbal_pitch * 0.72;
+  } else {
+    // Procedural fallback rig
+    const torsoY = 0.105 + (Math.max(0, Math.min(31, height)) / 31.0) * 0.135 + jump_h;
+    beniRoot.position.set(posX, 0, posZ);
+    beniRoot.rotation.y = -heading;
+    torsoGroup.position.set(0, torsoY, 0);
+    torsoGroup.rotation.z = -roll * 0.65;
+    gimbalYawGroup.rotation.y = -gimbal_yaw * 1.35;
+    gimbalPitchGroup.rotation.x = -gimbal_pitch * 0.75;
+
+    const hipL = new THREE.Vector3( 0.068, -0.012, 0).applyEuler(torsoGroup.rotation).add(torsoGroup.position);
+    const hipR = new THREE.Vector3(-0.068, -0.012, 0).applyEuler(torsoGroup.rotation).add(torsoGroup.position);
+    wheelL.position.set( TRACK_HALF, WHEEL_R + jump_h, 0);
+    wheelR.position.set(-TRACK_HALF, WHEEL_R + jump_h, 0);
+    wheelL.rotation.x = wheelAngleL;
+    wheelR.rotation.x = wheelAngleR;
+    updateLeg(legL, wheelL.position, hipL);
+    updateLeg(legR, wheelR.position, hipR);
+  }
+
+  // Update 14 RGBW LEDs (active 3D rig + 2D SVG)
+  const activeLeds = useUrdfRig ? urdfLedMeshes : ledMeshes;
+  const activeLight = useUrdfRig ? urdfEyeLight : eyeLight;
   if (leds && leds.length === 14) {
     let avgR = 0, avgG = 0, avgB = 0;
     for (let i = 0; i < 14; i++) {
       const c = rgbwHexToCss(leds[i]);
       avgR += c.r; avgG += c.g; avgB += c.b;
-      const mat = ledMeshes[i].material;
+      const mat = activeLeds[i].material;
       mat.color.setRGB(c.r / 255, c.g / 255, c.b / 255);
       mat.emissive.setRGB(c.r / 255, c.g / 255, c.b / 255);
       mat.emissiveIntensity = 0.25 + c.intensity * 2.4;
       const svgC = document.getElementById(`svg-led-${i}`);
       if (svgC) svgC.setAttribute('fill', c.css);
     }
-    eyeLight.color.setRGB(avgR / (14 * 255), avgG / (14 * 255), avgB / (14 * 255));
-    eyeLight.intensity = 0.08 + ((avgR + avgG + avgB) / (14 * 3 * 255)) * 0.45;
+    if (activeLight) {
+      activeLight.color.setRGB(avgR / (14 * 255), avgG / (14 * 255), avgB / (14 * 255));
+      activeLight.intensity = 0.08 + ((avgR + avgG + avgB) / (14 * 3 * 255)) * 0.45;
+    }
   }
 }
 
@@ -932,6 +1141,14 @@ window.addEventListener('resize', () => {
 
 // Initial load from server
 async function bootstrap() {
+  // Kick off official Open-Beni mesh/texture loading in parallel
+  tryLoadOpenBeniAssets().then((loaded) => {
+    if (loaded) {
+      if (motion) renderFrame(currentFrame);
+      else applyRobotPose({ height: 16, leds: manualLeds });
+    }
+  });
+
   const res = await fetch('/api/list');
   const lst = await res.json();
   motionSelect.innerHTML = '';

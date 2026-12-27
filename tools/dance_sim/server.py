@@ -114,6 +114,25 @@ def serialize_motion_for_sim(m: mba_tool.MbaMotion, audio_url: str | None = None
     return d
 
 
+def discover_assets_dir(explicit: Path | None = None) -> Path | None:
+    """Locate Mondo-Robotics/open-beni visual assets (meshes/ + textures/)."""
+    candidates: list[Path] = []
+    if explicit is not None:
+        candidates.append(explicit)
+    repo_root = TOOLS_DIR.parent
+    candidates.extend(
+        [
+            repo_root / "assets" / "beni_base",
+            repo_root.parent / "open-beni" / "assets" / "beni_base",
+            Path.home() / "repos" / "open-beni" / "assets" / "beni_base",
+        ]
+    )
+    for cand in candidates:
+        if (cand / "meshes" / "VIS_base_link_00_BASE_VIS.obj").is_file():
+            return cand.resolve()
+    return None
+
+
 class SimState:
     def __init__(
         self,
@@ -121,10 +140,12 @@ class SimState:
         wav_path: Path | None = None,
         motions_dir: Path | None = None,
         audio_dir: Path | None = None,
+        assets_dir: Path | None = None,
     ) -> None:
         self.motions: dict[str, Path] = {}
         self.wav_override: Path | None = wav_path if (wav_path and wav_path.exists()) else None
         self.audio_dir: Path | None = audio_dir if (audio_dir and audio_dir.is_dir()) else None
+        self.assets_dir: Path | None = discover_assets_dir(assets_dir)
         self.default_key: str | None = None
 
         if mba_path and mba_path.exists():
@@ -279,6 +300,44 @@ def make_handler(state: SimState) -> type[BaseHTTPRequestHandler]:
                 self._send_file_range(apath, ctype)
                 return
 
+            if parsed.path == "/api/assets":
+                if not state.assets_dir:
+                    self._send_json({"available": False, "skins": []})
+                    return
+                tex_dir = state.assets_dir / "textures"
+                skins: list[dict[str, str]] = []
+                if tex_dir.is_dir():
+                    for p in sorted(tex_dir.iterdir()):
+                        if p.name.startswith("beni_") and p.suffix.lower() in (".png", ".jpg", ".jpeg"):
+                            label = p.stem.removeprefix("beni_").replace("micai", "Camo").capitalize()
+                            skins.append({"label": label, "file": p.name})
+                self._send_json(
+                    {
+                        "available": True,
+                        "skins": skins,
+                        "default_skin": "beni_white.png",
+                    }
+                )
+                return
+
+            if parsed.path.startswith("/assets/"):
+                if not state.assets_dir:
+                    self.send_error(404, "Assets directory not configured")
+                    return
+                rel = urllib.parse.unquote(parsed.path[len("/assets/") :]).lstrip("/")
+                target = (state.assets_dir / rel).resolve()
+                try:
+                    target.relative_to(state.assets_dir)
+                except ValueError:
+                    self.send_error(403, "Forbidden")
+                    return
+                if not target.is_file():
+                    self.send_error(404, "Asset not found")
+                    return
+                ctype = mimetypes.guess_type(str(target))[0] or "application/octet-stream"
+                self._send_file_range(target, ctype)
+                return
+
             if parsed.path == "/api/live":
                 self._send_json(state.get_live())
                 return
@@ -319,12 +378,14 @@ def create_server(
     wav_path: Path | None = None,
     motions_dir: Path | None = None,
     audio_dir: Path | None = None,
+    assets_dir: Path | None = None,
 ) -> ThreadingHTTPServer:
     state = SimState(
         mba_path=mba_path,
         wav_path=wav_path,
         motions_dir=motions_dir,
         audio_dir=audio_dir,
+        assets_dir=assets_dir,
     )
     return ThreadingHTTPServer((host, port), make_handler(state))
 
@@ -337,6 +398,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--wav", type=Path, default=None, help="Optional local WAV file synced to --mba")
     ap.add_argument("--motions-dir", type=Path, default=None, help="Directory of .mba files to browse")
     ap.add_argument("--audio-dir", type=Path, default=None, help="Directory of motion WAV files")
+    ap.add_argument(
+        "--assets-dir",
+        type=Path,
+        default=None,
+        help="Path to Mondo-Robotics/open-beni assets/beni_base directory (auto-detected if omitted)",
+    )
     ap.add_argument("--open", action="store_true", help="Open browser automatically")
     args = ap.parse_args(argv)
 
@@ -347,6 +414,7 @@ def main(argv: list[str] | None = None) -> int:
         wav_path=args.wav,
         motions_dir=args.motions_dir,
         audio_dir=args.audio_dir,
+        assets_dir=args.assets_dir,
     )
     url = f"http://{args.host}:{srv.server_address[1]}/"
     print(f"Beni 3D Dance & Behavior Simulator running at {url}")
