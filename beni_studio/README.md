@@ -24,9 +24,9 @@ Self-hosted, zero-dependency static `aarch64` web application designed to run di
    - Drag-and-drop multi-file upload directly to `/mnt/internal/`, delete (including companion `.lrv`/`.thm`/`.origin.json`), and click-to-play speaker soundboard for uploaded `.wav` files and built-in `EN-US` voice prompts.
 
 5. **Eye LED Animation Studio**
-   - Visual 14-LED SK6812 RGBW faceplate (Viewer's Left Eye `0..6` & Right Eye `7..13`, diagonal bottom-right → top-left) with click/drag live painting, L↔R mirroring, RGB + Warm White (`W`) sliders, and whole-animation Re-Tint.
-   - Live hardware preview & playback via `/cmd/led/ctrl_oneway` (112-byte hex frames pushed via `md_busmon`), plus instant **Stop / Resume Idle Eyes**.
-   - Safe `/md/etc/led_*.csv` library with automatic `*_stock.csv` backup on first overwrite, write/delete protection on `*_stock.csv`, 1-click **Restore Stock**, timeline editor with RGBW tweening, and 8 procedural animation generators.
+   - Visual 14-LED SK6812 RGBW **2-3-2 hexagonal flower** faceplate (Viewer's Left `0..6`: top `[6,5]`, middle `[2,3,4]`, bottom `[1,0]`; Right `7..13` in lockstep; CW ring `[6,5,4,0,1,2]`) with click/drag live painting, L↔R mirroring, RGB + Warm White (`W`) sliders, and whole-animation Re-Tint.
+   - Live hardware preview & playback via `/cmd/led/ctrl_oneway` (112-byte hex frames) and native `md_sys` CSV hot-reload via `/cmd/led/effect_ctrl` (176-byte frames + 1-frame `led_daily.csv` reload kick + `action=4` custom-CSV heartbeat).
+   - Safe `/md/etc/led_*.csv` library with automatic `*_stock.csv` backup on first overwrite, write/delete protection on `*_stock.csv`, 1-click **Restore Stock**, timeline editor with RGBW tweening, and 9 hex-aware procedural animation generators (including Clockwise Spinner & Eyelid Blink).
 
 ## Build, Deploy & Run (On-Demand)
 
