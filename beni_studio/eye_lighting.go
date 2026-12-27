@@ -2,10 +2,12 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"image/jpeg"
 	"os"
 	"os/exec"
 	"sort"
+	"time"
 )
 
 // Pure-Go room-light luminance measurement and eye brightness adaptation.
@@ -124,7 +126,10 @@ func decodeSingleHevcKeyframeToJPEG(nal []byte) []byte {
 	if _, err := os.Stat(ffBin); err != nil {
 		ffBin = "ffmpeg"
 	}
-	cmd := exec.Command(
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(
+		ctx,
 		ffBin,
 		"-hide_banner", "-loglevel", "error",
 		"-threads", "1", "-thread_type", "slice",

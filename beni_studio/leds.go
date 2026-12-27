@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -17,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -392,13 +394,14 @@ type LedController struct {
 	emaLuma     float64
 	hasLuma     bool
 	autoTarget  float64
-	seq         uint32
-	proc        *exec.Cmd
-	procDone    chan struct{}
-	stdin       io.WriteCloser
-	cmdFactory  func() *exec.Cmd
-	stopCh      chan struct{}
-	lastNativeH time.Time
+	seq                     uint32
+	proc                    *exec.Cmd
+	procDone                chan struct{}
+	stdin                   io.WriteCloser
+	cmdFactory              func() *exec.Cmd
+	stopCh                  chan struct{}
+	lastNativeH             time.Time
+	nativeHeartbeatInFlight atomic.Bool
 }
 
 func NewLedController(store *LedStore) *LedController {
@@ -636,9 +639,10 @@ func (lc *LedController) loop() {
 				}
 			case "native":
 				// Send action=4 heartbeat periodically so md_sys keeps playing custom infinite CSVs
-				if now.Sub(lc.lastNativeH) >= 2*time.Second {
+				if now.Sub(lc.lastNativeH) >= 2*time.Second && lc.nativeHeartbeatInFlight.CompareAndSwap(false, true) {
 					lc.lastNativeH = now
 					go func() {
+						defer lc.nativeHeartbeatInFlight.Store(false)
 						_ = lc.PublishNativeEffect(4, 0, "")
 					}()
 				}
@@ -838,7 +842,9 @@ func (lc *LedController) HandleFile(w http.ResponseWriter, r *http.Request, name
 
 func (lc *LedController) PublishNativeEffect(action, playCount uint8, csvPath string) error {
 	pkt := BuildLedEffectCtrlPacket(uint64(time.Now().UnixNano()), action, playCount, csvPath)
-	cmd := exec.Command("/md/bin/md_busmon", "topic", "publish", "-t", "/cmd/led/effect_ctrl", "-d", hex.EncodeToString(pkt), "-c", "1")
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "/md/bin/md_busmon", "topic", "publish", "-t", "/cmd/led/effect_ctrl", "-d", hex.EncodeToString(pkt), "-c", "1")
 	cmd.Env = append(cmd.Environ(), "LD_LIBRARY_PATH=/md/lib:/usr/hobot/lib")
 	out, err := cmd.CombinedOutput()
 	if err != nil {

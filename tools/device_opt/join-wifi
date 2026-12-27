@@ -24,7 +24,10 @@ killall hostapd 2>/dev/null || true
 ip link set wlan1 down 2>/dev/null || true
 ip link set wlan0 up
 
-cat > /tmp/wpa_sta.conf <<EOF
+(
+    umask 077
+    rm -f /tmp/wpa_sta.conf
+    cat > /tmp/wpa_sta.conf <<EOF
 ctrl_interface=/var/run/wpa_supplicant
 update_config=1
 country=${WIFI_COUNTRY}
@@ -34,6 +37,7 @@ network={
     key_mgmt=WPA-PSK
 }
 EOF
+)
 chmod 600 /tmp/wpa_sta.conf
 
 killall wpa_supplicant udhcpc 2>/dev/null || true
