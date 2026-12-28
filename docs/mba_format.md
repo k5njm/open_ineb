@@ -153,9 +153,13 @@ To wire a custom `.mba` on a writable `/md` overlay:
 
 Because Beni's primary compute SoC is **ARM64 Linux (`aarch64`)** and `md_function_v2` communicates over shared-memory topics (`/dev/shm/md_bus_v2__*`), local simulation on an `aarch64` Linux host (or cross-arch container) can be layered cleanly in three tiers:
 
-1. **Tier 1 — 3D Kinematic Dance & Eye-LED Previewer:**
-   - Articulated 3D Beni (2-wheeled legs with height/crouch kinematics, body roll/pitch/yaw, gimbal pan/tilt, and all 14 RGBW hex eye LEDs) driven directly from `.mba` files + synced WAV audio at `50 Hz`.
-   - Ideal for rapid choreography design, beat alignment, LED prototyping, and verifying zero-drift heading before touching hardware.
+1. **Tier 1 — 3D Kinematic Dance & Eye-LED Previewer (`tools/dance_sim/`):**
+   - Run locally with zero external Python dependencies:
+     ```bash
+     python3 tools/dance_sim/server.py --mba path/to/dance.mba --wav path/to/audio.wav --open
+     ```
+   - Articulated 3D Beni (2-wheeled legs with dynamic height/roll IK, spinning wheels, gimbal pan/tilt head, and all 14 RGBW hex eye LEDs in exact 2-3-2 serpentine layout) synced to WAV audio at `50 Hz`, with counter-safety checks, a floor heading compass, ideal vs. yaw-lag heading drift modeling, manual pose sliders, and drag-and-drop `.mba`/`.wav` loading.
+   - Exposes `POST /api/live` (polled at `50 Hz` in **SIL Live** mode) so external Python scripts or Tier 2 `md_bus_v2` bridges can drive the 3D robot in real time.
 2. **Tier 2 — Native `md_function_v2` + `md_bus_v2` Software-in-the-Loop (SIL):**
    - Run the real `md_function_v2` binary inside an isolated rootfs (`bwrap`/container) backed by `/md/lib` and `/md/etc` (note `md_function_v2`'s built-in `RuntimeKind` `arm64`/`x86_sil` and `motion_viz_enabled` config hooks).
    - A lightweight mock hardware bridge injects synthetic `/status/control/status`, `/data/target/person_keypoints`, `/data/key/event`, and `/cmd/motion/play_cmd` onto `/dev/shm/md_bus_v2__*`, and forwards real `/cmd/control/ctrl_cmd`, `/cmd/led/ctrl_oneway`, and `/cmd/audio/play_file_req` outputs to the Tier 1 3D viewport and host audio.
