@@ -303,6 +303,10 @@ def build_synced_motion_config(
             if m.get("id") == pid_int:
                 m["enabled"] = True
                 m["motions"] = custom_motions
+                # Prevent head-press (203) from restarting a song already playing so
+                # beni-gesture-follow's head-press stop toggle can stop it cleanly.
+                if pool_id in ("203", "101"):
+                    m["same_priority_preempt"] = False
                 break
 
     # Append deterministic 1-to-1 mappings for every custom dance (9000..9999)
@@ -315,7 +319,7 @@ def build_synced_motion_config(
                 "motions": [b.motion_relpath],
                 "cooldown_ms": 0,
                 "priority": 30,
-                "same_priority_preempt": True,
+                "same_priority_preempt": False,
             }
         )
 
@@ -327,12 +331,13 @@ def build_motion_play_cmd_packet(
     seq: int,
     motion_id: int,
     *,
+    action: int = 1,
     target_id: int = 0,
     source_id: int = 0x0A,
     mono_ns: int | None = None,
     real_ns: int | None = None,
 ) -> bytes:
-    """Build stock-exact 64-byte /cmd/motion/play_cmd wire packet."""
+    """Build stock-exact 64-byte /cmd/motion/play_cmd wire packet (action: 1=play, 0=stop)."""
     if mono_ns is None:
         mono_ns = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
     if real_ns is None:
@@ -347,7 +352,15 @@ def build_motion_play_cmd_packet(
         real_ns,
         real_ns,
     )
-    body = struct.pack("<B3xIB3xIfI", 1, motion_id & 0xFFFFFFFF, 1, target_id & 0xFFFFFFFF, 0.0, 0)
+    body = struct.pack(
+        "<B3xIB3xIfI",
+        action & 0xFF,
+        motion_id & 0xFFFFFFFF,
+        1 if action == 1 else 0,
+        target_id & 0xFFFFFFFF,
+        0.0,
+        0,
+    )
     pkt = hdr + body
     assert len(pkt) == 64
     return pkt
@@ -627,6 +640,34 @@ def cmd_play(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_stop(args: argparse.Namespace) -> int:
+    pkt = build_motion_play_cmd_packet(seq=1, motion_id=0, action=0)
+    proc = subprocess.run(
+        [
+            "/md/bin/md_busmon",
+            "topic",
+            "publish",
+            "-t",
+            "/cmd/motion/play_cmd",
+            "--stdin-hex",
+            "--on-full",
+            "drop",
+        ],
+        input=(pkt.hex() + "\n").encode(),
+        env=_build_md_env(),
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        timeout=3,
+        check=False,
+    )
+    if proc.returncode != 0:
+        err = (proc.stderr or b"").decode(errors="replace").strip()
+        print(f"[beni-dance] Failed to stop motion: {err}", file=sys.stderr)
+        return 1
+    print("[beni-dance] Sent global motion STOP (action=0)")
+    return 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Custom dance bundle manager & jukebox CLI for Beni.")
     ap.add_argument("--dances-dir", type=Path, default=DEFAULT_DANCES_DIR)
@@ -666,6 +707,9 @@ def main() -> int:
     p_play = sub.add_parser("play", help="Trigger a dance immediately by slug or motion_id")
     p_play.add_argument("target", help="Dance slug or numeric motion_id (e.g. mexican_hat or 9001)")
     p_play.set_defaults(func=cmd_play)
+
+    p_stop = sub.add_parser("stop", help="Stop any currently playing dance/motion smoothly")
+    p_stop.set_defaults(func=cmd_stop)
 
     args = ap.parse_args()
     try:

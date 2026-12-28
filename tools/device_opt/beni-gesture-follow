@@ -36,8 +36,15 @@ from pathlib import Path
 
 SCHEDULER_SHM = "/dev/shm/md_bus_v2__status_scheduler_status"
 KEYPOINTS_SHM = "/dev/shm/md_bus_v2__data_target_person__keypoints"
+PLAY_CMD_SHM = "/dev/shm/md_bus_v2__cmd_motion_play__cmd"
+AUDIO_PLAY_STATUS_SHM = "/dev/shm/md_bus_v2__status_audio_play__file"
 PARAM_DB_PATH = "/private/param_center/param.db"
 DEFAULT_HEART_WAV = "/blackbox/opt/share/voice/companion_intro.wav"
+
+MOTION_HEAD_PRESS = 203
+MOTION_OPEN_PALM = 101
+MOTION_CUSTOM_DANCE_MIN = 9000
+MOTION_CUSTOM_DANCE_MAX = 9999
 
 MOTION_FOLLOW_TAIL = 132      # motion_config.json follow_back (trail_tracking: true)
 MOTION_FOLLOW_PARALLEL = 133  # motion_config.json follow_side (parallel_tracking: true)
@@ -557,10 +564,35 @@ def detect_hand_heart(
     )
 
 
+def parse_motion_play_cmd(seq: int, p: bytes) -> tuple[int, int, int, int] | None:
+    """Parse 64-byte /cmd/motion/play_cmd -> (seq, source_id, action, motion_id)."""
+    if len(p) < 48:
+        return None
+    source_id = struct.unpack_from("<I", p, 4)[0]
+    action = p[40]
+    motion_id = struct.unpack_from("<I", p, 44)[0]
+    return (seq, source_id, action, motion_id)
+
+
+def parse_audio_play_status(seq: int, p: bytes) -> tuple[int, int] | None:
+    """Parse /status/audio/play_file -> (seq, event). event=2 indicates playback completed."""
+    if len(p) < 48:
+        return None
+    event = p[44]
+    return (seq, event)
+
+
+def is_stoppable_dance_motion(motion_id: int) -> bool:
+    return motion_id in (MOTION_HEAD_PRESS, MOTION_OPEN_PALM) or (
+        MOTION_CUSTOM_DANCE_MIN <= motion_id <= MOTION_CUSTOM_DANCE_MAX
+    )
+
+
 def build_motion_play_cmd_packet(
     seq: int,
     motion_id: int,
     *,
+    action: int = 1,
     target_id: int = 0,
     param0: float = 0.0,
     source_id: int = 0x0A,
@@ -577,9 +609,9 @@ def build_motion_play_cmd_packet(
       [16..24] u64 CLOCK_MONOTONIC ns
       [24..32] u64 CLOCK_REALTIME ns
       [32..40] u64 CLOCK_REALTIME ns
-      [40]     u8  action (1 = PLAY)
-      [44..48] u32 motion_id (132 = Tail Follow, 133 = Parallel Follow)
-      [48]     u8  has_trigger (1)
+      [40]     u8  action (1 = PLAY, 0 = STOP)
+      [44..48] u32 motion_id (132 = Tail Follow, 133 = Parallel Follow, 0 = global stop)
+      [48]     u8  has_trigger (1 for play, 0 for stop)
       [52..56] u32 target_id
       [56..60] f32 param0
       [60..64] reserved 0
@@ -601,9 +633,9 @@ def build_motion_play_cmd_packet(
     )
     body = struct.pack(
         "<B3xIB3xIfI",
-        1,
+        action & 0xFF,
         motion_id & 0xFFFFFFFF,
-        1,
+        1 if action == 1 else 0,
         target_id & 0xFFFFFFFF,
         float(param0),
         0,
@@ -697,8 +729,8 @@ def apply_indoor_follow_params(
         return False
 
 
-def publish_motion_play_cmd(motion_id: int, target_id: int, seq: int) -> bool:
-    pkt = build_motion_play_cmd_packet(seq=seq, motion_id=motion_id, target_id=target_id)
+def publish_motion_play_cmd(motion_id: int, target_id: int, seq: int, *, action: int = 1) -> bool:
+    pkt = build_motion_play_cmd_packet(seq=seq, motion_id=motion_id, action=action, target_id=target_id)
     try:
         proc = subprocess.run(
             [
@@ -966,6 +998,7 @@ def main() -> int:
     ap.add_argument("--heart-cooldown-s", type=float, default=6.0, help="Cooldown seconds after Hand-Heart (default 6.0)")
     ap.add_argument("--heart-wav", default=DEFAULT_HEART_WAV, help=f"Voice WAV to play on Hand-Heart (default {DEFAULT_HEART_WAV})")
     ap.add_argument("--no-heart-gesture", action="store_true", help="Disable Hand-Heart voice greeting gesture")
+    ap.add_argument("--no-head-press-stop", action="store_true", help="Disable pressing head to stop an active dance/song")
     ap.add_argument("--cooldown-s", type=float, default=8.0, help="Cooldown seconds after a trigger (default 8.0)")
     ap.add_argument("--min-conf", type=float, default=0.35, help="Minimum keypoint confidence 0..1 (default 0.35)")
     ap.add_argument("--nav-level", type=int, choices=(0, 1, 2), default=2, help="Indoor nav_level (2=OA+Stairs, 1=OA, 0=Off)")
@@ -1016,15 +1049,67 @@ def main() -> int:
     audio_seq = 1
     last_monitor_log = 0.0
 
+    # Head-press-to-stop-song state: tracks active dance plays on /cmd/motion/play_cmd
+    # and /status/audio/play_file so a second head press (203) cleanly stops the active song.
+    init_play = read_latest_shm_payload(PLAY_CMD_SHM)
+    last_play_seq = init_play[0] if init_play else 0
+    init_aud = read_latest_shm_payload(AUDIO_PLAY_STATUS_SHM)
+    last_aud_seq = init_aud[0] if init_aud else 0
+    dance_active = False
+    dance_start_ts = 0.0
+    dance_max_end_ts = 0.0
+    last_stop_sent_ts = 0.0
+
     print(
         f"[beni-gesture-follow] started (mode={args.mode}/{motion_id}, hold={args.hold_s:.2f}s, "
         f"stop_gesture={not args.no_stop_gesture}, heart_gesture={not args.no_heart_gesture}, "
+        f"head_press_stop={not args.no_head_press_stop}, "
         f"nav_level={args.nav_level}, max_speed<={args.max_speed:.2f}m/s, monitor={args.monitor})",
         flush=True,
     )
 
     while running:
         now = time.monotonic()
+
+        # Check head-press-to-stop-song state machine on every poll tick
+        if not args.no_head_press_stop:
+            if dance_active and now >= dance_max_end_ts:
+                dance_active = False
+            aud_raw = read_latest_shm_payload(AUDIO_PLAY_STATUS_SHM)
+            if aud_raw and aud_raw[0] != last_aud_seq:
+                last_aud_seq = aud_raw[0]
+                parsed_aud = parse_audio_play_status(*aud_raw)
+                # event==2 means audio playback completed naturally
+                if parsed_aud is not None and parsed_aud[1] == 2 and dance_active and (now - dance_start_ts) >= 2.0:
+                    dance_active = False
+            play_raw = read_latest_shm_payload(PLAY_CMD_SHM)
+            if play_raw and play_raw[0] != last_play_seq:
+                last_play_seq = play_raw[0]
+                parsed_play = parse_motion_play_cmd(*play_raw)
+                if parsed_play is not None:
+                    _, _src, act, mid = parsed_play
+                    if act == 0:
+                        dance_active = False
+                    elif act == 1 and mid == MOTION_HEAD_PRESS and dance_active and (now - dance_start_ts) >= 1.2 and (now - last_stop_sent_ts) >= 1.0:
+                        last_stop_sent_ts = now
+                        dance_active = False
+                        if args.monitor:
+                            print("[monitor] WOULD STOP active dance on head press (203)", flush=True)
+                        else:
+                            print(
+                                f"[beni-gesture-follow] HEAD-PRESS WHILE DANCING (elapsed={now - dance_start_ts:.1f}s) "
+                                f"-> stopping active dance/song (action=0)",
+                                flush=True,
+                            )
+                            ok = publish_motion_play_cmd(motion_id=0, target_id=0, seq=pub_seq, action=0)
+                            pub_seq += 1
+                            if not args.no_leds:
+                                play_confirm_eye_flash("180600D0", duration_s=0.6, period_s=0.6, brightness=0.8)
+                            print(f"[beni-gesture-follow] /cmd/motion/play_cmd(STOP) published ok={ok}", flush=True)
+                    elif act == 1 and is_stoppable_dance_motion(mid):
+                        dance_active = True
+                        dance_start_ts = now
+                        dance_max_end_ts = now + 45.0
 
         sched_raw = read_latest_shm_payload(SCHEDULER_SHM)
         sched = parse_scheduler_status(*sched_raw) if sched_raw else None

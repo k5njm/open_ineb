@@ -110,6 +110,8 @@ def test_install_sync_and_counter_safe_head_press():
 
         # Pool 203 safety guard: only counter_safe=True mexican_hat enters 203 by default!
         assert by_id[203]["motions"] == ["9001/beni_9001_mexican_hat.mba"]
+        assert by_id[203]["same_priority_preempt"] is False
+        assert by_id[9001]["same_priority_preempt"] is False
         # Pool 101 allows floor-glide disco
         assert by_id[101]["motions"] == ["9002/beni_9002_disco.mba"]
 

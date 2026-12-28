@@ -326,3 +326,19 @@ def test_kws_enabled_set_parameter_packet_layout():
     assert struct.unpack_from("<H", pkt0, 48)[0] == 0x0102  # type=2, len=1
     assert pkt0[50] == 0
     assert pkt1[50] == 1
+
+
+def test_motion_stop_packet_and_play_cmd_parser():
+    stop_pkt = mod.build_motion_play_cmd_packet(seq=7, motion_id=0, action=0, mono_ns=10, real_ns=20)
+    assert len(stop_pkt) == 64
+    assert stop_pkt[40] == 0  # STOP
+    assert struct.unpack_from("<I", stop_pkt, 44)[0] == 0  # global stop
+    assert stop_pkt[48] == 0
+    assert mod.parse_motion_play_cmd(7, stop_pkt) == (7, 0x0A, 0, 0)
+
+    play_pkt = mod.build_motion_play_cmd_packet(seq=8, motion_id=9003, action=1, mono_ns=11, real_ns=21)
+    assert mod.parse_motion_play_cmd(8, play_pkt) == (8, 0x0A, 1, 9003)
+    assert mod.is_stoppable_dance_motion(203)
+    assert mod.is_stoppable_dance_motion(101)
+    assert mod.is_stoppable_dance_motion(9003)
+    assert not mod.is_stoppable_dance_motion(132)
