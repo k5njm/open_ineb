@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "slug": "rock",
+  "title": "We Will Rock You",
+  "motion_id": 9007,
+  "mba": "beni_9007_rock.mba",
+  "wav": "beni_9007_rock.wav",
+  "duration_s": 31.0,
+  "counter_safe": false,
+  "floor_radius_m": 0.16,
+  "bpm": 81.0,
+  "led_theme": "arena_red_gold",
+  "end_heading_lag_deg": 6.9,
+  "pools": [
+    "101"
+  ],
+  "weight": 100,
+  "notes": "Stomp-stomp-CLAP lunges & recoils transitioning into Brian May guitar solo headbanging, rock spin, and power stance."
+}

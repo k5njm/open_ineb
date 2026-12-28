@@ -175,3 +175,15 @@ def test_play_cmd_packet_layout():
     assert pkt[0:4] == b"\x01\x02\x01\x00"
     assert struct.unpack_from("<III", pkt, 4) == (0x0A, 3, 24)
     assert struct.unpack_from("<I", pkt, 44)[0] == 9001
+
+
+def test_repo_dances_catalog_valid_and_no_wavs():
+    dances_root = ROOT / "dances"
+    assert dances_root.is_dir()
+    # Copyright guard: never commit .wav files into dances/
+    assert list(dances_root.rglob("*.wav")) == []
+    bundles = mod.discover_bundles(dances_root, require_wav=False)
+    assert len(bundles) == 8
+    for b in bundles:
+        warnings = mod.validate_mba_file(Path(b.bundle_dir) / b.mba, expected_wav=b.wav)
+        assert warnings == [], (b.slug, warnings)

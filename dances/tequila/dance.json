@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "slug": "tequila",
+  "title": "Tequila Fiesta",
+  "motion_id": 9008,
+  "mba": "beni_9008_tequila.mba",
+  "wav": "beni_9008_tequila.wav",
+  "duration_s": 30.0,
+  "counter_safe": false,
+  "floor_radius_m": 0.156,
+  "bpm": 92.3,
+  "led_theme": "lime_gold_fiesta",
+  "end_heading_lag_deg": 8.8,
+  "pools": [
+    "101"
+  ],
+  "weight": 100,
+  "notes": "Latin cha-cha floor glides (<=16cm), fiesta twirl, dead-stop freeze + right-eye wink at 28.0s, and TEQUILA! pop."
+}

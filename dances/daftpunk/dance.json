@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "slug": "daftpunk",
+  "title": "Robot Pop & Lock",
+  "motion_id": 9003,
+  "mba": "beni_9003_daftpunk.mba",
+  "wav": "beni_9003_daftpunk.wav",
+  "duration_s": 29.88,
+  "counter_safe": false,
+  "floor_radius_m": 0.068,
+  "bpm": 122.5,
+  "led_theme": "neon_cyan_purple",
+  "end_heading_lag_deg": 6.9,
+  "pools": [
+    "101"
+  ],
+  "weight": 100,
+  "notes": "Quantized robot pop-and-lock snaps, stepped <=16cm moonwalk glides, turntable swivel, and overdrive lock-out finale."
+}
