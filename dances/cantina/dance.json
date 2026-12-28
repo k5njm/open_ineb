@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "slug": "cantina",
+  "title": "Cantina Band Groove",
+  "motion_id": 9004,
+  "mba": "beni_9004_cantina.mba",
+  "wav": "beni_9004_cantina.wav",
+  "duration_s": 30.0,
+  "counter_safe": false,
+  "floor_radius_m": 0.157,
+  "bpm": 133.3,
+  "led_theme": "warm_cantina_gold",
+  "end_heading_lag_deg": 8.8,
+  "pools": [
+    "101"
+  ],
+  "weight": 100,
+  "notes": "Playful Mos Eisley ragtime hop-scoots (<=16cm), call-and-response cheeky peeks, twirl, and jazz bow finale."
+}

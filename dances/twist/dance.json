@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "slug": "twist",
+  "title": "Let's Twist Again",
+  "motion_id": 9006,
+  "mba": "beni_9006_twist.mba",
+  "wav": "beni_9006_twist.wav",
+  "duration_s": 30.5,
+  "counter_safe": false,
+  "floor_radius_m": 0.157,
+  "bpm": 162.2,
+  "led_theme": "retro_jukebox",
+  "end_heading_lag_deg": -41.9,
+  "pools": [
+    "101"
+  ],
+  "weight": 100,
+  "notes": "Classic twist-down-low & up with counter-rotating gaze-lock head, twist-glides (<=16cm), and pop finale."
+}

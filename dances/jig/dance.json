@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "slug": "jig",
+  "title": "Irish Jig Reel",
+  "motion_id": 9005,
+  "mba": "beni_9005_jig.mba",
+  "wav": "beni_9005_jig.wav",
+  "duration_s": 30.5,
+  "counter_safe": false,
+  "floor_radius_m": 0.153,
+  "bpm": 105.3,
+  "led_theme": "emerald_celtic_gold",
+  "end_heading_lag_deg": 5.0,
+  "pools": [
+    "101"
+  ],
+  "weight": 100,
+  "notes": "Rapid 4x height tap-footwork, crisp heel-toe floor taps (<=16cm), Celtic spin, and triumphant Lord-of-the-Dance finish."
+}

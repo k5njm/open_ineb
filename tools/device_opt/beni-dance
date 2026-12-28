@@ -93,7 +93,7 @@ def validate_mba_file(mba_path: Path, expected_wav: str = "") -> list[str]:
     return warnings
 
 
-def load_dance_bundle(bundle_dir: Path) -> DanceBundle:
+def load_dance_bundle(bundle_dir: Path, *, require_wav: bool = True) -> DanceBundle:
     manifest_path = bundle_dir / "dance.json"
     if not manifest_path.is_file():
         raise ValueError(f"Missing dance.json in {bundle_dir}")
@@ -133,7 +133,7 @@ def load_dance_bundle(bundle_dir: Path) -> DanceBundle:
     if wav:
         if not SAFE_FILE_RE.match(wav) or not wav.endswith(".wav"):
             raise ValueError(f"{manifest_path}: invalid wav filename {wav!r}")
-        if not (bundle_dir / wav).is_file():
+        if require_wav and not (bundle_dir / wav).is_file():
             raise ValueError(f"{manifest_path}: wav file not found: {bundle_dir / wav}")
 
     duration_s = float(data.get("duration_s", 0.0))
@@ -186,7 +186,7 @@ def load_dance_bundle(bundle_dir: Path) -> DanceBundle:
     )
 
 
-def discover_bundles(dances_dir: Path) -> list[DanceBundle]:
+def discover_bundles(dances_dir: Path, *, require_wav: bool = True) -> list[DanceBundle]:
     if not dances_dir.is_dir():
         return []
     bundles: list[DanceBundle] = []
@@ -195,7 +195,7 @@ def discover_bundles(dances_dir: Path) -> list[DanceBundle]:
     for child in sorted(dances_dir.iterdir()):
         if not child.is_dir() or not (child / "dance.json").is_file():
             continue
-        b = load_dance_bundle(child)
+        b = load_dance_bundle(child, require_wav=require_wav)
         if b.motion_id in seen_ids:
             raise ValueError(
                 f"Duplicate motion_id={b.motion_id} between {seen_ids[b.motion_id]!r} and {b.slug!r}"
@@ -388,6 +388,7 @@ def sync_dances(
     etc_dir: Path,
     md_etc_dir: Path,
     restart: bool = True,
+    allow_missing_wav: bool = False,
 ) -> dict[str, Any]:
     live_cfg_path = md_etc_dir / "motion_config.json"
     stock_cfg_path = md_etc_dir / "motion_config_stock.json"
@@ -398,7 +399,7 @@ def sync_dances(
         shutil.copy2(live_cfg_path, stock_cfg_path)
 
     stock_cfg = json.loads(stock_cfg_path.read_text(encoding="utf-8"))
-    bundles = discover_bundles(dances_dir)
+    bundles = discover_bundles(dances_dir, require_wav=not allow_missing_wav)
     policy = load_pool_policy(etc_dir)
 
     copied = 0
@@ -412,9 +413,12 @@ def sync_dances(
             copied += 1
         if b.wav:
             wav_src = bdir / b.wav
-            wav_dst = md_etc_dir / "motion_audio_resource" / b.wav
-            if _copy_if_changed(wav_src, wav_dst):
-                copied += 1
+            if wav_src.is_file():
+                wav_dst = md_etc_dir / "motion_audio_resource" / b.wav
+                if _copy_if_changed(wav_src, wav_dst):
+                    copied += 1
+            elif allow_missing_wav:
+                warnings.append(f"{b.slug}: optional audio {b.wav} not present (running silent)")
 
     new_cfg = build_synced_motion_config(stock_cfg, bundles, policy)
     rendered = json.dumps(new_cfg, indent=2) + "\n"
@@ -444,7 +448,7 @@ def sync_dances(
 
 
 def cmd_list(args: argparse.Namespace) -> int:
-    bundles = discover_bundles(args.dances_dir)
+    bundles = discover_bundles(args.dances_dir, require_wav=False)
     policy = load_pool_policy(args.etc_dir)
     active_203 = _resolve_pool_motions("203", bundles, policy) or []
     active_101 = _resolve_pool_motions("101", bundles, policy) or []
@@ -486,13 +490,14 @@ def cmd_list(args: argparse.Namespace) -> int:
 
 def cmd_install(args: argparse.Namespace) -> int:
     src_dir = Path(args.bundle_dir).resolve()
-    b = load_dance_bundle(src_dir)
+    allow_missing = bool(getattr(args, "allow_missing_wav", False))
+    b = load_dance_bundle(src_dir, require_wav=not allow_missing)
     warnings = validate_mba_file(src_dir / b.mba, expected_wav=b.wav)
     for w in warnings:
         print(f"[beni-dance] WARNING: {w}", file=sys.stderr)
 
     # Check for motion_id collision with any other installed slug
-    for existing in discover_bundles(args.dances_dir):
+    for existing in discover_bundles(args.dances_dir, require_wav=False):
         if existing.motion_id == b.motion_id and existing.slug != b.slug:
             raise ValueError(
                 f"motion_id={b.motion_id} already owned by {existing.slug!r}; choose a different ID"
@@ -502,7 +507,7 @@ def cmd_install(args: argparse.Namespace) -> int:
     dst_dir.mkdir(parents=True, exist_ok=True)
     _copy_if_changed(src_dir / "dance.json", dst_dir / "dance.json")
     _copy_if_changed(src_dir / b.mba, dst_dir / b.mba)
-    if b.wav:
+    if b.wav and (src_dir / b.wav).is_file():
         _copy_if_changed(src_dir / b.wav, dst_dir / b.wav)
 
     print(f"[beni-dance] Installed {b.slug} (id={b.motion_id}, counter_safe={b.counter_safe}, radius={b.floor_radius_m:.2f}m) -> {dst_dir}")
@@ -512,6 +517,7 @@ def cmd_install(args: argparse.Namespace) -> int:
             etc_dir=args.etc_dir,
             md_etc_dir=args.md_etc_dir,
             restart=not args.no_restart,
+            allow_missing_wav=allow_missing,
         )
         print(f"[beni-dance] Synced: {json.dumps(res)}")
     return 0
@@ -592,6 +598,7 @@ def cmd_sync(args: argparse.Namespace) -> int:
         etc_dir=args.etc_dir,
         md_etc_dir=args.md_etc_dir,
         restart=not args.no_restart,
+        allow_missing_wav=bool(getattr(args, "allow_missing_wav", False)),
     )
     for w in res["warnings"]:
         print(f"[beni-dance] WARNING: {w}", file=sys.stderr)
@@ -682,6 +689,7 @@ def main() -> int:
 
     p_inst = sub.add_parser("install", help="Validate & install a dance bundle directory")
     p_inst.add_argument("bundle_dir", help="Directory containing dance.json + .mba (+ .wav)")
+    p_inst.add_argument("--allow-missing-wav", action="store_true", help="Allow installing choreography without WAV audio")
     p_inst.add_argument("--no-sync", action="store_true")
     p_inst.add_argument("--no-restart", action="store_true")
     p_inst.set_defaults(func=cmd_install)
@@ -701,6 +709,7 @@ def main() -> int:
     p_pin.set_defaults(func=cmd_pin)
 
     p_sync = sub.add_parser("sync", help="Sync all installed dance bundles into /md/etc & motion_config.json")
+    p_sync.add_argument("--allow-missing-wav", action="store_true", help="Allow syncing choreography without WAV audio")
     p_sync.add_argument("--no-restart", action="store_true")
     p_sync.set_defaults(func=cmd_sync)
 

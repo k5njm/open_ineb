@@ -189,7 +189,7 @@ All custom behaviors live cleanly on the persistent `/blackbox/opt/` partition (
 - **Auto Room-Light Eye Dimming (`beni_studio/eye_lighting.go`, adapted from [saphid/beni-lab](https://github.com/saphid/beni-lab)):** Samples 10–90th percentile trimmed-mean camera luma and smoothly scales eye LED brightness (`0.10..0.95`) for comfortable indoor lighting.
 
 ### 6.7 Custom Dance Manager & `9000–9999` Registry (`beni-dance`)
-- **Tool:** [`tools/device_opt/beni-dance`](../tools/device_opt/beni-dance)
+- **Tool & Included Dances:** [`tools/device_opt/beni-dance`](../tools/device_opt/beni-dance) + 8 ready-to-install `.mba` choreographies in [`dances/`](../dances/README.md) (`9001–9008`)
 - **Persistent bundle layout (`/blackbox/opt/share/dances/<slug>/`):** Survives `/md` overlay rebuilds and OTAs. Each custom routine is a self-contained folder with `<file>.mba` (`MBA1` choreography + RGBW eye track), an optional 48 kHz mono S16_LE `<file>.wav` soundtrack, and a `dance.json` manifest (`schema_version: 1`):
   ```json
   {
