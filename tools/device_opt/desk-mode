@@ -63,7 +63,17 @@ desk_on() {
     [ "${1:-}" = "--deep" ] && deep=1
     echo "[desk-mode] Entering low-power desk mode (deep=$deep)..."
 
-    /usr/bin/mdctl.sh stop "${HEAVY_APPS[@]}" >/dev/null 2>&1 || true
+    # If Beni is currently standing, smoothly fold into a controlled Sit/Stow pose
+    # BEFORE stopping md_control/md_function_v2 so his legs never drop limp.
+    if [ -x /blackbox/opt/bin/beni-wakeup ]; then
+        /blackbox/opt/bin/beni-wakeup --sit || true
+    fi
+
+    # Stop heavy apps in parallel (serial mdctl.sh stop takes ~35-40s; parallel takes ~2s)
+    for app in "${HEAVY_APPS[@]}"; do
+        /usr/bin/mdctl.sh stop "$app" >/dev/null 2>&1 &
+    done
+    wait
     killall cam-service.real cam-service traced traced_probes 2>/dev/null || true
     set_govs_desk
 
@@ -76,7 +86,7 @@ desk_on() {
         echo "standard" > "$STATE_FILE"
     fi
 
-    sleep 2
+    sleep 1
     echo "[desk-mode] Active! (SSH :2222, wlan0, md_sys, md_netmanager remain live.)"
     desk_status
 }
@@ -105,11 +115,12 @@ desk_off() {
         sleep 2
     fi
 
-    # 3. Start ONLY the stopped heavy apps (do NOT touch md_sys or md_netmanager!)
+    # 3. Start ONLY the stopped heavy apps in parallel (do NOT touch md_sys or md_netmanager!)
     for app in "${HEAVY_APPS[@]}"; do
         [ -x "/md/bin/${app}" ] || continue
-        /usr/bin/mdctl.sh start "$app" >/dev/null 2>&1 || true
+        /usr/bin/mdctl.sh start "$app" >/dev/null 2>&1 &
     done
+    wait
 
     sleep 3
     ensure_wifi

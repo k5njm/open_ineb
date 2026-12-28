@@ -15,22 +15,33 @@ Logs to stdout/stderr (redirect to /tmp/beni_btn_daemon.log when run from init.d
 
 from __future__ import annotations
 
+import math
 import os
+import shutil
 import signal
 import struct
 import subprocess
 import sys
+import threading
 import time
+import wave
 from pathlib import Path
 
 SHM_KEY_EVENT = Path("/dev/shm/md_bus_v2__data_key_event")
 STUDIO_BIN = Path("/blackbox/opt/bin/beni-studio")
 DESK_BIN = Path("/blackbox/opt/bin/desk-mode")
+WAKEUP_BIN = Path("/blackbox/opt/bin/beni-wakeup")
 VOICE_BIN = Path("/blackbox/opt/bin/beni-droid-voice")
 LED_BIN = Path("/blackbox/opt/bin/beni-led")
+AUDIO_PLAYER = Path("/md/bin/test_audio_file_player")
 
-TAP_WINDOW_S = 1.45  # PMU emits short clicks at ~0.85-1.15s min cadence
+TAP_WINDOW_S = 2.10  # Comfortable window above PMU's ~0.85-1.25s click debounce
 POLL_S = 0.04
+# Warm C-major ascending pips: C5 -> E5 -> G5 -> C6
+TAP_FREQS_HZ = (523.25, 659.25, 783.99, 1046.50)
+TAP_COLORS = ("warm", "cyan", "green", "amber")
+TAP_WAV_DIR = Path("/tmp")
+VOICE_PROMPT_DIR = Path("/blackbox/opt/share/voice")
 
 
 def log(msg: str) -> None:
@@ -74,6 +85,217 @@ def is_pmu_power_click(slot: bytes) -> tuple[bool, int]:
     return (key_id == 1 and rc_index == 0xFF), pmu_ts_ms
 
 
+def build_md_env() -> dict[str, str]:
+    env = dict(os.environ)
+    libs = ["/md/lib", "/usr/hobot/lib"]
+    deps = Path("/md/deps")
+    if deps.is_dir():
+        libs.extend(str(p) for p in sorted(deps.glob("*/lib")) if p.is_dir())
+    if env.get("LD_LIBRARY_PATH"):
+        libs.append(env["LD_LIBRARY_PATH"])
+    env["LD_LIBRARY_PATH"] = ":".join(libs)
+    return env
+
+
+def ensure_tap_audio() -> tuple[list[Path], list[Path]]:
+    """Pre-generate 4 short ascending musical pips (C5, E5, G5, C6) for zero-latency tap feedback.
+
+    Generates both:
+      - 48kHz stereo S16_LE WAVs (/tmp/beni_tap_N.wav) for md_audio (test_audio_file_player)
+      - 48kHz stereo S32_LE raw PCM (/tmp/beni_tap_N.s32) with 90ms AW88166 PA lock lead-in
+        for direct hw:1,1 ALSA playback during Desk Mode (AW88166 PLL requires S32_LE!).
+    """
+    sr = 48000
+    body_n = int(sr * 0.11)
+    lead_n = int(sr * 0.09)
+    tail_n = int(sr * 0.03)
+    attack = int(sr * 0.008)
+    wavs: list[Path] = []
+    s32s: list[Path] = []
+    for idx, freq in enumerate(TAP_FREQS_HZ, start=1):
+        wav_path = TAP_WAV_DIR / f"beni_tap_{idx}.wav"
+        s32_path = TAP_WAV_DIR / f"beni_tap_{idx}.s32"
+        wavs.append(wav_path)
+        s32s.append(s32_path)
+        if wav_path.exists() and wav_path.stat().st_size > 16000 and s32_path.exists() and s32_path.stat().st_size > 60000:
+            continue
+        pcm16 = bytearray(body_n * 4)
+        pcm32 = bytearray((lead_n + body_n + tail_n) * 8)
+        for i in range(body_n):
+            t = i / float(sr)
+            env = (i / float(attack)) if i < attack else math.exp(-5.0 * (i - attack) / float(max(1, body_n - attack)))
+            # Warm fundamental + gentle 2nd harmonic (no harsh square click)
+            sig = 0.80 * math.sin(2.0 * math.pi * freq * t) + 0.20 * math.sin(2.0 * math.pi * (2.0 * freq) * t)
+            amp = sig * env * 0.50
+            v16 = max(-32767, min(32767, int(amp * 32767.0)))
+            v32 = max(-2147483647, min(2147483647, int(amp * 2147483647.0)))
+            struct.pack_into("<hh", pcm16, i * 4, v16, v16)
+            struct.pack_into("<ii", pcm32, (lead_n + i) * 8, v32, v32)
+        tmp_w = wav_path.with_suffix(".wav.tmp")
+        with wave.open(str(tmp_w), "wb") as wf:
+            wf.setnchannels(2)
+            wf.setsampwidth(2)
+            wf.setframerate(sr)
+            wf.writeframes(bytes(pcm16))
+        tmp_w.replace(wav_path)
+        tmp_s = s32_path.with_suffix(".s32.tmp")
+        tmp_s.write_bytes(bytes(pcm32))
+        tmp_s.replace(s32_path)
+    return wavs, s32s
+
+
+class FastAudioPub:
+    """Persistent md_busmon publisher for <5ms /cmd/audio/play_file_req in Full Mode."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._proc: subprocess.Popen | None = None
+        self._seq = 1
+
+    def _ensure_locked(self) -> bool:
+        if self._proc is not None and self._proc.poll() is None:
+            return True
+        self.close_locked()
+        if not Path("/md/bin/md_busmon").exists():
+            return False
+        try:
+            self._proc = subprocess.Popen(
+                [
+                    "/md/bin/md_busmon",
+                    "topic",
+                    "publish",
+                    "-t",
+                    "/cmd/audio/play_file_req",
+                    "--stdin-hex",
+                    "--on-full",
+                    "drop",
+                ],
+                env=build_md_env(),
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            return True
+        except Exception:
+            self._proc = None
+            return False
+
+    def close_locked(self) -> None:
+        if self._proc is not None:
+            try:
+                if self._proc.stdin is not None:
+                    self._proc.stdin.close()
+                self._proc.wait(timeout=1)
+            except Exception:
+                try:
+                    self._proc.kill()
+                except Exception:
+                    pass
+            self._proc = None
+
+    def close(self) -> None:
+        with self._lock:
+            self.close_locked()
+
+    def play(self, wav_path: Path) -> bool:
+        with self._lock:
+            if not self._ensure_locked() or self._proc is None or self._proc.stdin is None:
+                return False
+            seq = self._seq
+            self._seq += 1
+            mono_ns = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
+            real_ns = time.time_ns()
+            pb = str(wav_path).encode("utf-8")[:128].ljust(129, b"\x00")
+            pkt = (
+                struct.pack("<4BIIIQQQIHB", 1, 2, 0, 0, 0x20, seq, 176, mono_ns, real_ns, real_ns, seq, 0xFFFF, 1)
+                + pb
+            )
+            try:
+                self._proc.stdin.write((pkt.hex() + "\n").encode())
+                self._proc.stdin.flush()
+                return True
+            except Exception:
+                self.close_locked()
+                return False
+
+
+AUDIO_PUB = FastAudioPub()
+TRANSITION_LOCK = threading.Lock()
+TRANSITION_BUSY = False
+
+
+def play_tap_beep(tap_num: int, wavs: list[Path], s32s: list[Path]) -> None:
+    """Play an immediate ascending beep + brief eye flash on each registered button tap."""
+    idx = min(max(tap_num, 1), len(TAP_FREQS_HZ)) - 1
+    flash_eyes(TAP_COLORS[idx], 0.28)
+    try:
+        if is_proc_running("md_audio") and wavs[idx].exists():
+            if AUDIO_PUB.play(wavs[idx]):
+                return
+            if AUDIO_PLAYER.exists():
+                subprocess.Popen(
+                    [str(AUDIO_PLAYER), "play", "-p", str(wavs[idx])],
+                    env=build_md_env(),
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+        elif s32s[idx].exists():
+            subprocess.Popen(
+                ["aplay", "-q", "-D", "hw:1,1", "-t", "raw", "-f", "S32_LE", "-r", "48000", "-c", "2", str(s32s[idx])],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+    except Exception:
+        pass
+
+
+VOICE_TMP_CACHE_DIR = Path("/tmp/beni_voice")
+
+
+def _stage_for_md_audio(wav_path: Path) -> Path:
+    """Mirror WAV outside /tmp or /md into /tmp/beni_voice so md_audio's path allowlist accepts it."""
+    s = str(wav_path)
+    if s.startswith(("/tmp/", "/md/")):
+        return wav_path
+    VOICE_TMP_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    dst = VOICE_TMP_CACHE_DIR / wav_path.name
+    st = wav_path.stat()
+    if not dst.exists() or dst.stat().st_size != st.st_size or int(dst.stat().st_mtime) != int(st.st_mtime):
+        tmp = dst.with_suffix(".tmp")
+        shutil.copy2(wav_path, tmp)
+        os.replace(tmp, dst)
+    return dst
+
+
+def play_voice_prompt(slug: str, fallback_sfx: str, *, wait: bool = False) -> None:
+    """Play a pre-rendered custom voice prompt from /blackbox/opt/share/voice/{slug}.{wav,s32}.
+
+    Uses <5ms FastAudioPub (/cmd/audio/play_file_req) when md_audio is running and direct
+    S32_LE ALSA playback on hw:1,1 when in Desk Mode. Falls back to astromech SFX if absent.
+    """
+    wav_path = VOICE_PROMPT_DIR / f"{slug}.wav"
+    s32_path = VOICE_PROMPT_DIR / f"{slug}.s32"
+    try:
+        if is_proc_running("md_audio") and wav_path.exists():
+            staged = _stage_for_md_audio(wav_path)
+            if AUDIO_PUB.play(staged):
+                if wait:
+                    with wave.open(str(staged), "rb") as w:
+                        dur = w.getnframes() / float(max(1, w.getframerate()))
+                    time.sleep(min(max(0.2, dur) + 0.15, 4.5))
+                return
+        if not is_proc_running("md_audio") and s32_path.exists():
+            cmd = ["aplay", "-q", "-D", "hw:1,1", "-t", "raw", "-f", "S32_LE", "-r", "48000", "-c", "2", str(s32_path)]
+            if wait:
+                subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+            else:
+                subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return
+    except Exception:
+        pass
+    play_sfx(fallback_sfx, 0.65, wait=wait)
+
+
 def play_sfx(style: str, volume: float = 0.65, wait: bool = False) -> None:
     if not VOICE_BIN.exists():
         return
@@ -111,7 +333,7 @@ def toggle_studio() -> None:
         log("Double-tap -> stopping beni-studio")
         subprocess.run(["killall", "beni-studio"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         flash_eyes("amber", 0.5)
-        play_sfx("sleepy", 0.60)
+        play_voice_prompt("stopping_beni_studio", "sleepy")
     else:
         if not STUDIO_BIN.exists():
             log(f"Double-tap -> {STUDIO_BIN} not installed")
@@ -128,26 +350,51 @@ def toggle_studio() -> None:
         )
         log_fh.close()
         flash_eyes("cyan", 0.6)
-        play_sfx("affirmative", 0.65)
+        play_voice_prompt("starting_beni_studio", "affirmative")
+
+
+def _run_desk_toggle() -> None:
+    global TRANSITION_BUSY
+    try:
+        in_desk = not is_proc_running("md_control") and not is_proc_running("md_camera")
+        if in_desk:
+            log("Triple-tap -> exiting desk-mode (desk-mode off) + wake-up stretch")
+            flash_eyes("green", 0.6)
+            # Speak immediately in Desk Mode (S32_LE) before md_audio claims hw:1,1
+            play_voice_prompt("waking_up", "wakeup", wait=True)
+            subprocess.run([str(DESK_BIN), "off"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if WAKEUP_BIN.exists():
+                log("Running wake-up stand & stretch choreography...")
+                res = subprocess.run([str(WAKEUP_BIN), "--wait", "30"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                log(f"Wake-up choreography finished (rc={res.returncode})")
+            else:
+                time.sleep(1.5)
+                play_sfx("wakeup", 0.65)
+        else:
+            log("Triple-tap -> entering desk-mode (desk-mode on)")
+            flash_eyes("blue", 0.6)
+            play_voice_prompt("entering_desk_mode", "sleepy", wait=True)
+            AUDIO_PUB.close()
+            subprocess.run([str(DESK_BIN), "on"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception as exc:
+        log(f"ERROR in desk-mode transition: {exc}")
+    finally:
+        with TRANSITION_LOCK:
+            TRANSITION_BUSY = False
 
 
 def toggle_desk_mode() -> None:
+    global TRANSITION_BUSY
     if not DESK_BIN.exists():
         log(f"Triple-tap -> {DESK_BIN} not installed")
         play_sfx("negative", 0.65)
         return
-    in_desk = not is_proc_running("md_control") and not is_proc_running("md_camera")
-    if in_desk:
-        log("Triple-tap -> exiting desk-mode (desk-mode off)")
-        flash_eyes("green", 0.6)
-        subprocess.run([str(DESK_BIN), "off"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        time.sleep(1.5)
-        play_sfx("wakeup", 0.65)
-    else:
-        log("Triple-tap -> entering desk-mode (desk-mode on)")
-        flash_eyes("blue", 0.6)
-        play_sfx("sleepy", 0.60, wait=True)
-        subprocess.run([str(DESK_BIN), "on"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    with TRANSITION_LOCK:
+        if TRANSITION_BUSY:
+            log("Desk-mode transition already in progress; ignoring duplicate triple-tap")
+            return
+        TRANSITION_BUSY = True
+    threading.Thread(target=_run_desk_toggle, daemon=True).start()
 
 
 def dispatch_taps(count: int) -> None:
@@ -170,6 +417,8 @@ def main() -> int:
 
     signal.signal(signal.SIGTERM, _stop)
     signal.signal(signal.SIGINT, _stop)
+
+    tap_wavs, tap_s32s = ensure_tap_audio()
 
     # Wait for md_sys to create the key_event SHM ring
     log("Waiting for /dev/shm/md_bus_v2__data_key_event ...")
@@ -204,9 +453,20 @@ def main() -> int:
                     off = hdr + idx * stride
                     ok, pmu_ts = is_pmu_power_click(raw[off : off + stride])
                     if ok and pmu_ts != last_pmu_ts:
+                        with TRANSITION_LOCK:
+                            busy = TRANSITION_BUSY
+                        if busy:
+                            last_pmu_ts = pmu_ts
+                            log(f"Ignored tap during active mode transition (seq={s}, pmu_ts={pmu_ts})")
+                            continue
+                        # Guard against buffered SHM bursts merging taps spaced further apart than TAP_WINDOW_S
+                        if tap_count > 0 and last_pmu_ts >= 0 and pmu_ts > last_pmu_ts:
+                            if (pmu_ts - last_pmu_ts) > int(TAP_WINDOW_S * 1000) + 350:
+                                tap_count = 0
                         last_pmu_ts = pmu_ts
                         tap_count += 1
                         last_tap_mono = now
+                        play_tap_beep(tap_count, tap_wavs, tap_s32s)
                         log(f"Power button tap #{tap_count} (seq={s}, pmu_ts={pmu_ts})")
                 last_seq = seq
 
@@ -220,6 +480,7 @@ def main() -> int:
 
         time.sleep(POLL_S)
 
+    AUDIO_PUB.close()
     log("Exiting cleanly.")
     return 0
 

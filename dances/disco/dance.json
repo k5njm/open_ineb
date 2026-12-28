@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "slug": "disco",
+  "title": "Disco \u2014 Stayin' Alive",
+  "motion_id": 9002,
+  "mba": "beni_9002_disco.mba",
+  "wav": "beni_9002_disco.wav",
+  "duration_s": 31.0,
+  "counter_safe": false,
+  "floor_radius_m": 0.157,
+  "bpm": 103.5,
+  "led_theme": "rainbow_disco",
+  "end_heading_lag_deg": 5.0,
+  "pools": [
+    "101"
+  ],
+  "weight": 100,
+  "notes": "Multi-act Saturday Night Fever strut with <=16cm floor glides, crouch-to-hip-pop swagger, disco spin, and Travolta finale pose."
+}

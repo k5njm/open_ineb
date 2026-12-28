@@ -1,0 +1,605 @@
+#!/blackbox/opt/bin/python3
+"""beni-eye-viz — Live 30 Hz music visualizer on Beni's 14 SK6812 RGBW eye LEDs.
+
+Rides on md_audio's built-in 50 Hz LSTM+DBN beat tracker (/dev/shm/md_bus_v2__status_audio_rhythm)
+with zero extra audio/model CPU load, rendering 3 distinct 2-3-2 hex-flower visualizations and
+smoothly cross-fading between them:
+  1. bloom   — Radial beat shockwave from center pupils (3, 10) out to the 6 petals
+  2. vu      — Symmetrical 3-row physical VU meter (bottom -> mid -> top peak-hold)
+  3. spinner — BPM-locked counter-rotating comet petals reversing every 4-beat bar
+  4. auto    — Cycles bloom -> vu -> spinner with 2.2s smooth RGBW cross-fades
+
+Usage:
+  beni-eye-viz                          Auto daemon: activates when music plays in Ego Mode
+  beni-eye-viz --always                 Always-on live visualizer reactive to room audio
+  beni-eye-viz --demo 122 --duration 24 Virtual 122 BPM demo cycling all 3 cross-fading styles
+  beni-eye-viz --style vu --always      Lock to a single style (bloom | vu | spinner | auto)
+"""
+
+from __future__ import annotations
+
+import argparse
+import math
+import os
+import signal
+import struct
+import subprocess
+import sys
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+RHYTHM_SHM = "/dev/shm/md_bus_v2__status_audio_rhythm"
+SCHEDULER_SHM = "/dev/shm/md_bus_v2__status_scheduler_status"
+LED_CTRL_SHM = Path("/dev/shm/md_bus_v2__cmd_led_ctrl__oneway")
+LED_DAILY_CSV = "/md/etc/led_daily.csv"
+
+# Verified 2-3-2 physical pixel map (looking at Beni from the front):
+#      Viewer's Left Eye (0..6)        Viewer's Right Eye (7..13)
+#           [6]     [5]                     [13]     [12]        (TOP)
+#        [2]    [3]    [4]               [9]     [10]    [11]    (MID)
+#           [1]     [0]                     [8]      [7]         (BOT)
+LEFT_CENTER = 3
+RIGHT_CENTER = 10
+LEFT_RING = (6, 5, 4, 0, 1, 2)         # Clockwise outer ring
+RIGHT_RING_MIRROR = (12, 13, 9, 8, 7, 11)  # Mirrored counter-clockwise ring
+ROW_BOT = (1, 0, 8, 7)
+ROW_MID = (2, 3, 4, 9, 10, 11)
+ROW_TOP = (6, 5, 13, 12)
+
+WARM_DAILY = (0x18, 0x06, 0x00, 0xD0)
+STYLES = ("bloom", "vu", "spinner")
+
+
+@dataclass(frozen=True)
+class RhythmSample:
+    seq: int
+    session_id: int
+    state: int
+    sample_mono_ns: int
+    beat_origin_ns: int
+    bpm: float
+    beat_confidence: float
+    music_score: float
+    beat_locked: bool
+    energy_fast: float
+    music_state: int
+    energy_norm: float
+
+
+def clamp(v: float, lo: float = 0.0, hi: float = 1.0) -> float:
+    return lo if v < lo else (hi if v > hi else v)
+
+
+def smoothstep(t: float) -> float:
+    x = clamp(t)
+    return x * x * (3.0 - 2.0 * x)
+
+
+def hsv_to_rgbw(h: float, s: float, v: float, warm_w: float = 0.0) -> tuple[float, float, float, float]:
+    """Convert HSV [0..1] + optional warm-white channel [0..1] to 0..255 RGBW floats."""
+    h = h % 1.0
+    s = clamp(s)
+    v = clamp(v)
+    i = int(h * 6.0)
+    f = h * 6.0 - i
+    p = v * (1.0 - s)
+    q = v * (1.0 - f * s)
+    t = v * (1.0 - (1.0 - f) * s)
+    i %= 6
+    if i == 0:
+        r, g, b = v, t, p
+    elif i == 1:
+        r, g, b = q, v, p
+    elif i == 2:
+        r, g, b = p, v, t
+    elif i == 3:
+        r, g, b = p, q, v
+    elif i == 4:
+        r, g, b = t, p, v
+    else:
+        r, g, b = v, p, q
+    return (r * 255.0, g * 255.0, b * 255.0, clamp(warm_w) * 255.0)
+
+
+def pack_rgbw(px: tuple[float, float, float, float], brightness: float = 1.0) -> int:
+    b = clamp(brightness)
+    r = max(0, min(255, int(round(px[0] * b))))
+    g = max(0, min(255, int(round(px[1] * b))))
+    bl = max(0, min(255, int(round(px[2] * b))))
+    w = max(0, min(255, int(round(px[3] * b))))
+    return (r << 24) | (g << 16) | (bl << 8) | w
+
+
+def blend_frames(
+    a: list[tuple[float, float, float, float]],
+    b: list[tuple[float, float, float, float]],
+    alpha: float,
+) -> list[tuple[float, float, float, float]]:
+    t = smoothstep(alpha)
+    inv = 1.0 - t
+    return [
+        (
+            a[i][0] * inv + b[i][0] * t,
+            a[i][1] * inv + b[i][1] * t,
+            a[i][2] * inv + b[i][2] * t,
+            a[i][3] * inv + b[i][3] * t,
+        )
+        for i in range(14)
+    ]
+
+
+def read_latest_shm_payload(path: str) -> tuple[int, bytes] | None:
+    """Read (seq, payload) from an md_bus_v2 SHM ring (supports V26.11 fmt=5 & V26.12 fmt=6)."""
+    try:
+        st_size = os.path.getsize(path)
+        if st_size < 0x180:
+            return None
+        with open(path, "rb") as f:
+            hdr = f.read(64)
+            if len(hdr) < 64:
+                return None
+            seq = struct.unpack_from("<Q", hdr, 0)[0]
+            if seq == 0:
+                return None
+            cap = struct.unpack_from("<I", hdr, 0x10)[0]
+            slot_size = struct.unpack_from("<I", hdr, 0x14)[0]
+            fmt_ver = struct.unpack_from("<I", hdr, 0x1C)[0]
+            hdr_size = 0x180
+            if fmt_ver >= 6:
+                off = struct.unpack_from("<I", hdr, 0x38)[0]
+                hdr_size = off if (0x180 <= off < st_size) else 0x2C0
+            if cap == 0 or slot_size < 8 or hdr_size + cap * slot_size > st_size:
+                return None
+            idx = (seq - 1) % cap
+            f.seek(hdr_size + idx * slot_size)
+            slot = f.read(slot_size)
+            if len(slot) < 8:
+                return None
+            mlen = struct.unpack_from("<I", slot, 0)[0]
+            if mlen == 0 or mlen > slot_size - 4 or 4 + mlen > len(slot):
+                return None
+            return seq, slot[4 : 4 + mlen]
+    except OSError:
+        return None
+
+
+def parse_rhythm_sample(seq: int, p: bytes) -> RhythmSample | None:
+    """Parse 120-byte /status/audio/rhythm payload (verified against V26.12 md_audio 0x4209c8)."""
+    if len(p) < 116:
+        return None
+    session_id = struct.unpack_from("<I", p, 44)[0]
+    state = struct.unpack_from("<I", p, 48)[0]
+    sample_mono_ns, beat_origin_ns = struct.unpack_from("<QQ", p, 56)
+    bpm, beat_conf, music_score = struct.unpack_from("<3f", p, 80)
+    beat_locked = p[92] != 0
+    energy_fast = struct.unpack_from("<f", p, 104)[0]
+    music_state = p[108]
+    energy_norm = struct.unpack_from("<f", p, 112)[0]
+
+    # Guard against NaN/Inf from uninitialized estimates
+    if not math.isfinite(bpm):
+        bpm = 0.0
+    if not math.isfinite(beat_conf):
+        beat_conf = 0.0
+    if not math.isfinite(music_score):
+        music_score = 0.0
+    if not math.isfinite(energy_fast):
+        energy_fast = 0.0
+    if not math.isfinite(energy_norm):
+        energy_norm = 0.0
+
+    return RhythmSample(
+        seq=seq,
+        session_id=session_id,
+        state=state,
+        sample_mono_ns=sample_mono_ns,
+        beat_origin_ns=beat_origin_ns,
+        bpm=bpm,
+        beat_confidence=clamp(beat_conf),
+        music_score=clamp(music_score),
+        beat_locked=beat_locked,
+        energy_fast=clamp(energy_fast),
+        music_state=music_state,
+        energy_norm=clamp(energy_norm),
+    )
+
+
+def is_ego_active() -> bool:
+    raw = read_latest_shm_payload(SCHEDULER_SHM)
+    if raw is None or len(raw[1]) < 79:
+        return False
+    p = raw[1]
+    return p[0x2C] == 1 and p[0x2D] == 0 and p[0x2F] == 0 and p[0x30] == 0 and p[0x4E] == 1
+
+
+class VizEngine:
+    """Stateful 3-mode music visualizer with smooth cosine cross-fading."""
+
+    def __init__(self, style: str = "auto", switch_beats: int = 16, fade_s: float = 2.2) -> None:
+        self.fixed_style = None if style == "auto" else style
+        self.switch_beats = max(4, switch_beats)
+        self.fade_s = max(0.2, fade_s)
+
+        self.style_idx = 0
+        self.prev_style_idx = 0
+        self.fade_t = 1.0
+        self.last_switch_t = 0.0
+        self.last_switch_beat = 0
+
+        self.beat_count = 0.0
+        self.last_t: float | None = None
+        self.vu_level = 0.0
+        self.vu_peak = 0.0
+        self.energy_ema = 0.35
+
+    def _compute_beat_pos(self, now_s: float, now_ns: int, sample: RhythmSample | None, demo_bpm: float | None) -> tuple[float, float, float]:
+        """Return (beat_count_continuous, beat_phase [0..1), effective_energy [0..1])."""
+        if self.last_t is None:
+            self.last_t = now_s
+        dt = max(0.0, min(0.2, now_s - self.last_t))
+        self.last_t = now_s
+
+        if demo_bpm is not None:
+            bpm = max(40.0, min(200.0, demo_bpm))
+            self.beat_count += dt * (bpm / 60.0)
+            phase = self.beat_count % 1.0
+            # Synthetic lively musical energy curve (verses + chorus swell + crisp beat hits)
+            swell = 0.55 + 0.35 * math.sin(now_s * 0.42)
+            hit = math.exp(-7.5 * phase)
+            energy = clamp(0.28 + 0.42 * swell + 0.38 * hit)
+            return self.beat_count, phase, energy
+
+        if sample is None:
+            self.beat_count += dt * (110.0 / 60.0)
+            return self.beat_count, self.beat_count % 1.0, 0.25
+
+        bpm = sample.bpm if (40.0 <= sample.bpm <= 190.0) else 112.0
+        if sample.beat_locked and sample.beat_origin_ns > 0 and now_ns >= sample.beat_origin_ns:
+            period_ns = 60.0e9 / bpm
+            exact_beats = (now_ns - sample.beat_origin_ns) / period_ns
+            phase = exact_beats % 1.0
+            self.beat_count = exact_beats
+        else:
+            self.beat_count += dt * (bpm / 60.0)
+            phase = self.beat_count % 1.0
+
+        # Blend fast energy + normalized loudness + beat pulse for lively, non-jittery response
+        raw_e = 0.65 * sample.energy_fast + 0.35 * sample.energy_norm
+        self.energy_ema = 0.82 * self.energy_ema + 0.18 * raw_e
+        # Auto-gain relative to recent baseline so quiet & loud songs both pop cleanly
+        boosted = clamp((raw_e - self.energy_ema * 0.45) * 2.1 + 0.20)
+        beat_kick = math.exp(-7.0 * phase) * (0.35 if sample.beat_locked else 0.18)
+        energy = clamp(boosted + beat_kick)
+        return self.beat_count, phase, energy
+
+    def _render_bloom(self, beats: float, phase: float, energy: float) -> list[tuple[float, float, float, float]]:
+        """Style 0: Radial beat shockwave from center pupils out to the 6 petals."""
+        # Hue glides slowly with bar count + shifts toward electric magenta/cyan on high energy
+        base_hue = (0.08 + beats * 0.012 + energy * 0.22) % 1.0
+        ring_hue = (base_hue + 0.14) % 1.0
+
+        # Center pupils flash hot on downbeat (phase ~ 0), with warm white core
+        pupil_hit = math.exp(-6.5 * phase)
+        pupil_v = clamp(0.28 + 0.72 * pupil_hit * (0.55 + 0.45 * energy))
+        pupil_col = hsv_to_rgbw(base_hue, 0.55, pupil_v, warm_w=0.55 * pupil_hit)
+
+        # Outer petals catch the expanding shockwave ~0.18 beats after the center hit
+        wave_d = (phase - 0.18) % 1.0
+        wave = math.exp(-5.0 * wave_d)
+        frame: list[tuple[float, float, float, float]] = [(0.0, 0.0, 0.0, 0.0)] * 14
+        frame[LEFT_CENTER] = pupil_col
+        frame[RIGHT_CENTER] = pupil_col
+
+        for k in range(6):
+            # Subtle angular shimmer around the 6 petals
+            shimmer = 0.85 + 0.15 * math.sin(beats * 1.5 + k * (math.pi / 3.0))
+            v = clamp((0.14 + 0.82 * wave * (0.45 + 0.55 * energy)) * shimmer)
+            h = (ring_hue + k * 0.03) % 1.0
+            col = hsv_to_rgbw(h, 0.92, v, warm_w=0.08 * wave)
+            frame[LEFT_RING[k]] = col
+            frame[RIGHT_RING_MIRROR[k]] = col
+        return frame
+
+    def _render_vu(self, beats: float, phase: float, energy: float, dt: float) -> list[tuple[float, float, float, float]]:
+        """Style 1: Symmetrical 3-row physical VU equalizer (bottom -> mid -> top peak-hold)."""
+        # Fast attack, smooth musical decay
+        if energy > self.vu_level:
+            self.vu_level = 0.55 * self.vu_level + 0.45 * energy
+        else:
+            self.vu_level = max(0.0, self.vu_level - dt * 1.35)
+
+        if self.vu_level >= self.vu_peak:
+            self.vu_peak = self.vu_level
+        else:
+            self.vu_peak = max(self.vu_level, self.vu_peak - dt * 0.55)
+
+        lv = clamp(self.vu_level * 1.15)
+        hue_shift = (beats * 0.008) % 1.0
+
+        # Row fill levels: Bottom [0..0.38], Mid [0.30..0.72], Top [0.62..1.0]
+        bot_v = clamp(lv / 0.38)
+        mid_v = clamp((lv - 0.28) / 0.42)
+        top_v = clamp((lv - 0.60) / 0.35)
+        peak_spark = clamp((self.vu_peak - 0.72) / 0.25) * (0.65 + 0.35 * math.exp(-8.0 * phase))
+
+        bot_col = hsv_to_rgbw((0.36 + hue_shift) % 1.0, 0.88, 0.18 + 0.78 * bot_v, warm_w=0.10 * bot_v)
+        mid_col = hsv_to_rgbw((0.54 + hue_shift) % 1.0, 0.92, 0.08 + 0.88 * mid_v)
+        pupil_col = hsv_to_rgbw((0.50 + hue_shift) % 1.0, 0.70, 0.15 + 0.85 * mid_v, warm_w=0.25 * mid_v)
+        top_col = hsv_to_rgbw((0.86 + hue_shift) % 1.0, 0.85, max(top_v, peak_spark * 0.85), warm_w=0.45 * peak_spark)
+
+        frame: list[tuple[float, float, float, float]] = [(0.0, 0.0, 0.0, 0.0)] * 14
+        for idx in ROW_BOT:
+            frame[idx] = bot_col
+        for idx in ROW_MID:
+            frame[idx] = pupil_col if idx in (LEFT_CENTER, RIGHT_CENTER) else mid_col
+        for idx in ROW_TOP:
+            frame[idx] = top_col
+        return frame
+
+    def _render_spinner(self, beats: float, phase: float, energy: float) -> list[tuple[float, float, float, float]]:
+        """Style 2: BPM-locked counter-rotating comet petals reversing every 4-beat bar."""
+        bar_idx = int(beats // 4.0)
+        bar_frac = (beats % 4.0) / 4.0
+        direction = 1.0 if (bar_idx % 2 == 0) else -1.0
+        head_pos = (bar_frac * 6.0 * direction) % 6.0
+
+        base_hue = (0.58 + bar_idx * 0.13) % 1.0
+        pupil_pulse = 0.22 + 0.65 * math.exp(-5.5 * phase) * (0.5 + 0.5 * energy)
+        pupil_col = hsv_to_rgbw((base_hue + 0.5) % 1.0, 0.60, pupil_pulse, warm_w=0.35 * pupil_pulse)
+
+        frame: list[tuple[float, float, float, float]] = [(0.0, 0.0, 0.0, 0.0)] * 14
+        frame[LEFT_CENTER] = pupil_col
+        frame[RIGHT_CENTER] = pupil_col
+
+        for k in range(6):
+            # Signed angular distance behind the comet head (0 = head, 1..5 = tail)
+            dist = ((head_pos - k) * direction) % 6.0
+            tail = math.exp(-0.95 * dist)
+            v = clamp(0.06 + (0.42 + 0.58 * energy) * tail)
+            h = (base_hue + dist * 0.055) % 1.0
+            col = hsv_to_rgbw(h, 0.95, v, warm_w=0.22 * (tail ** 3))
+            frame[LEFT_RING[k]] = col
+            frame[RIGHT_RING_MIRROR[k]] = col
+        return frame
+
+    def _render_by_name(self, name: str, beats: float, phase: float, energy: float, dt: float) -> list[tuple[float, float, float, float]]:
+        if name == "bloom":
+            return self._render_bloom(beats, phase, energy)
+        if name == "vu":
+            return self._render_vu(beats, phase, energy, dt)
+        return self._render_spinner(beats, phase, energy)
+
+    def step(
+        self,
+        now_s: float,
+        now_ns: int,
+        sample: RhythmSample | None,
+        *,
+        demo_bpm: float | None = None,
+    ) -> tuple[list[tuple[float, float, float, float]], str]:
+        prev_t = self.last_t if self.last_t is not None else now_s
+        dt = max(0.001, min(0.2, now_s - prev_t))
+        beats, phase, energy = self._compute_beat_pos(now_s, now_ns, sample, demo_bpm)
+
+        if self.fixed_style is not None:
+            return self._render_by_name(self.fixed_style, beats, phase, energy, dt), self.fixed_style
+
+        # Auto mode: trigger smooth cross-fade to next visualization every N beats (or 12s)
+        if self.last_switch_t == 0.0:
+            self.last_switch_t = now_s
+            self.last_switch_beat = int(beats)
+        elif (int(beats) - self.last_switch_beat) >= self.switch_beats or (now_s - self.last_switch_t) >= 12.0:
+            self.prev_style_idx = self.style_idx
+            self.style_idx = (self.style_idx + 1) % len(STYLES)
+            self.fade_t = 0.0
+            self.last_switch_t = now_s
+            self.last_switch_beat = int(beats)
+
+        cur_name = STYLES[self.style_idx]
+        cur_frame = self._render_by_name(cur_name, beats, phase, energy, dt)
+        if self.fade_t < 1.0:
+            self.fade_t = min(1.0, self.fade_t + dt / self.fade_s)
+            prev_name = STYLES[self.prev_style_idx]
+            prev_frame = self._render_by_name(prev_name, beats, phase, energy, dt)
+            return blend_frames(prev_frame, cur_frame, self.fade_t), f"{prev_name}->{cur_name}"
+        return cur_frame, cur_name
+
+
+class LedBus:
+    def __init__(self) -> None:
+        self.seq = 1
+        if LED_CTRL_SHM.exists():
+            try:
+                raw = LED_CTRL_SHM.read_bytes()
+                self.seq = struct.unpack_from("<Q", raw, 0)[0] + 10
+            except Exception:
+                pass
+        env = dict(os.environ)
+        libs = ["/md/lib", "/usr/hobot/lib"]
+        deps = Path("/md/deps")
+        if deps.is_dir():
+            libs.extend(str(p) for p in sorted(deps.glob("*/lib")) if p.is_dir())
+        env["LD_LIBRARY_PATH"] = ":".join(libs)
+        self.proc = subprocess.Popen(
+            [
+                "/md/bin/md_busmon",
+                "topic",
+                "publish",
+                "-t",
+                "/cmd/led/ctrl_oneway",
+                "--stdin-hex",
+                "--on-full",
+                "drop",
+            ],
+            env=env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+
+    def send(self, leds: list[int]) -> None:
+        if self.proc.poll() is not None or self.proc.stdin is None:
+            return
+        now_ns = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
+        pkt = struct.pack(
+            "<IIIIQQQIIQ14I",
+            0x00010201,
+            0x1B1A,
+            0,
+            72,
+            now_ns,
+            now_ns,
+            now_ns,
+            0,
+            self.seq & 0xFFFFFFFF,
+            now_ns // 1000,
+            *leds,
+        )
+        self.seq += 1
+        self.proc.stdin.write((pkt.hex() + "\n").encode())
+        self.proc.stdin.flush()
+
+    def close(self) -> None:
+        try:
+            if self.proc.stdin is not None:
+                self.proc.stdin.close()
+            self.proc.wait(timeout=2)
+        except Exception:
+            self.proc.kill()
+
+
+def restore_daily_eyes() -> None:
+    led_bin = Path("/blackbox/opt/bin/beni-led")
+    if led_bin.exists():
+        try:
+            subprocess.run(
+                [str(led_bin), "effect", "play", LED_DAILY_CSV, "0"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=3,
+                check=False,
+            )
+        except Exception:
+            pass
+
+
+def is_music_detected(sample: RhythmSample | None) -> bool:
+    """True when md_audio's LSTM beat tracker reports active room music."""
+    if sample is None:
+        return False
+    if sample.beat_locked and sample.bpm >= 40.0 and sample.energy_norm >= 0.08:
+        return True
+    return sample.music_score >= 0.45 and sample.energy_norm >= 0.14
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Live 30 Hz multi-mode music visualizer on Beni's 14 RGBW eye LEDs.")
+    ap.add_argument("--style", choices=("auto", "bloom", "vu", "spinner"), default="auto", help="Visualization mode (default: auto cross-fade)")
+    ap.add_argument("--switch-beats", type=int, default=16, help="Beats between auto style cross-fades (default: 16)")
+    ap.add_argument("--fade-s", type=float, default=2.2, help="Cross-fade duration in seconds (default: 2.2)")
+    ap.add_argument("--brightness", type=float, default=0.85, help="Global brightness 0.1..1.0 (default: 0.85)")
+    ap.add_argument("--fps", type=float, default=30.0, help="Frame rate in Hz (default: 30)")
+    ap.add_argument("--always", action="store_true", help="Always visualize room audio (skip music-detection gate)")
+    ap.add_argument("--demo", type=float, default=None, metavar="BPM", help="Virtual BPM demo mode (no audio needed, e.g. --demo 122)")
+    ap.add_argument("--duration", type=float, default=0.0, help="Auto-exit after N seconds (0 = run forever)")
+    args = ap.parse_args()
+
+    running = True
+
+    def _stop(_sig, _frame) -> None:
+        nonlocal running
+        running = False
+
+    signal.signal(signal.SIGTERM, _stop)
+    signal.signal(signal.SIGINT, _stop)
+
+    dt = 1.0 / max(5.0, min(50.0, args.fps))
+    viz = VizEngine(style=args.style, switch_beats=args.switch_beats, fade_s=args.fade_s)
+    warm_frame = [tuple(float(c) for c in WARM_DAILY)] * 14
+
+    bus: LedBus | None = None
+    active = False
+    music_on_since: float | None = None
+    music_off_since: float | None = None
+    mix_alpha = 0.0
+    t_start = time.monotonic()
+
+    mode_str = f"demo({args.demo:.0f}bpm)" if args.demo else ("always" if args.always else "auto-music")
+    print(f"[beni-eye-viz] started (mode={mode_str}, style={args.style}, brightness={args.brightness:.2f}, fps={args.fps:.0f})", flush=True)
+
+    try:
+        while running:
+            now_s = time.monotonic()
+            if args.duration > 0.0 and (now_s - t_start) >= args.duration:
+                break
+
+            now_ns = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
+            sample: RhythmSample | None = None
+            if args.demo is None:
+                raw = read_latest_shm_payload(RHYTHM_SHM)
+                if raw is not None:
+                    sample = parse_rhythm_sample(*raw)
+
+            want_active = True if (args.demo is not None or args.always) else False
+            if not want_active:
+                music_now = is_music_detected(sample) and is_ego_active()
+                if music_now:
+                    music_off_since = None
+                    if music_on_since is None:
+                        music_on_since = now_s
+                    if (now_s - music_on_since) >= 1.0:
+                        want_active = True
+                else:
+                    music_on_since = None
+                    if active:
+                        if music_off_since is None:
+                            music_off_since = now_s
+                        # Hold visualizer for 2.5s across brief musical breaks
+                        want_active = (now_s - music_off_since) < 2.5
+
+            if want_active and not active:
+                active = True
+                if bus is None:
+                    bus = LedBus()
+                bpm_info = f"{sample.bpm:.0f}bpm" if sample and sample.bpm > 0 else mode_str
+                print(f"[beni-eye-viz] ENGAGED ({bpm_info})", flush=True)
+
+            if active:
+                if want_active:
+                    mix_alpha = min(1.0, mix_alpha + dt / 0.65)
+                else:
+                    mix_alpha = max(0.0, mix_alpha - dt / 0.85)
+
+                frame, _label = viz.step(now_s, now_ns, sample, demo_bpm=args.demo)
+                blended = blend_frames(warm_frame, frame, mix_alpha) if mix_alpha < 1.0 else frame
+                leds = [pack_rgbw(px, args.brightness) for px in blended]
+                if bus is not None:
+                    bus.send(leds)
+
+                if not want_active and mix_alpha <= 0.0:
+                    active = False
+                    music_off_since = None
+                    if bus is not None:
+                        bus.close()
+                        bus = None
+                    restore_daily_eyes()
+                    print("[beni-eye-viz] DISENGAGED -> restored warm daily eyes", flush=True)
+                time.sleep(dt)
+            else:
+                time.sleep(0.15)
+    finally:
+        if bus is not None:
+            # Smooth quick fade back to warm daily eyes on clean exit
+            for k in range(10, -1, -1):
+                f = blend_frames(warm_frame, warm_frame, 1.0)
+                bus.send([pack_rgbw(px, args.brightness * (0.5 + 0.5 * k / 10.0)) for px in f])
+                time.sleep(0.03)
+            bus.close()
+            restore_daily_eyes()
+        print("[beni-eye-viz] stopped.", flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
