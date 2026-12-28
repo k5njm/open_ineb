@@ -1,0 +1,723 @@
+#!/blackbox/opt/bin/python3
+"""Custom dance bundle manager & jukebox CLI for Beni (LZ110, V26.12+).
+
+Manages self-contained custom dance bundles under /blackbox/opt/share/dances/<slug>/
+(persistent across /md overlay rebuilds and OTAs), assigns deterministic custom
+motion_ids in 9000..9999 (stock uses 0..506, 901, 902), syncs .mba/.wav assets into
+/md/etc/motions/<id>/ and /md/etc/motion_audio_resource/, atomically regenerates
+/md/etc/motion_config.json from the untouched /md/etc/motion_config_stock.json backup,
+and triggers any dance directly via 64-byte /cmd/motion/play_cmd.
+
+Bundle layout (/blackbox/opt/share/dances/<slug>/):
+  - dance.json   metadata manifest (schema_version=1)
+  - <file>.mba   MBA1 binary motion file
+  - <file>.wav   optional 48 kHz mono S16_LE PCM audio track
+"""
+
+from __future__ import annotations
+
+import argparse
+import gzip
+import json
+import os
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import time
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any
+
+DEFAULT_DANCES_DIR = Path("/blackbox/opt/share/dances")
+DEFAULT_ETC_DIR = Path("/blackbox/opt/etc")
+DEFAULT_MD_ETC_DIR = Path("/md/etc")
+
+CUSTOM_ID_MIN = 9000
+CUSTOM_ID_MAX = 9999
+ALLOWED_POOLS = ("203", "101", "102")
+SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
+SAFE_FILE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+
+@dataclass(frozen=True)
+class DanceBundle:
+    schema_version: int
+    slug: str
+    title: str
+    motion_id: int
+    mba: str
+    wav: str
+    duration_s: float
+    counter_safe: bool
+    floor_radius_m: float
+    bpm: float
+    led_theme: str
+    end_heading_lag_deg: float
+    pools: tuple[str, ...]
+    weight: float
+    notes: str
+    bundle_dir: str = ""
+
+    @property
+    def motion_relpath(self) -> str:
+        return f"{self.motion_id}/{self.mba}"
+
+    def to_public_dict(self) -> dict[str, Any]:
+        d = asdict(self)
+        d["pools"] = list(self.pools)
+        d.pop("bundle_dir", None)
+        return d
+
+
+def validate_mba_file(mba_path: Path, expected_wav: str = "") -> list[str]:
+    """Verify MBA1 magic header and return any non-fatal audio-path mismatch warnings."""
+    warnings: list[str] = []
+    if not mba_path.is_file():
+        raise ValueError(f"MBA file missing: {mba_path}")
+    raw = mba_path.read_bytes()
+    if len(raw) < 18 or raw[:4] != b"MBA1":
+        raise ValueError(f"Invalid MBA1 header in {mba_path} (got {raw[:4]!r})")
+    if expected_wav:
+        try:
+            # MBA1 has a 16-byte header followed by gzip payload containing audio path UTF-8
+            payload = gzip.decompress(raw[16:])
+            expected_path = f"/md/etc/motion_audio_resource/{expected_wav}".encode("utf-8")
+            if expected_path not in payload:
+                warnings.append(
+                    f"{mba_path.name}: gzip payload does not reference {expected_path.decode()}"
+                )
+        except Exception as exc:
+            warnings.append(f"{mba_path.name}: could not inspect gzip payload ({exc})")
+    return warnings
+
+
+def load_dance_bundle(bundle_dir: Path) -> DanceBundle:
+    manifest_path = bundle_dir / "dance.json"
+    if not manifest_path.is_file():
+        raise ValueError(f"Missing dance.json in {bundle_dir}")
+    try:
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise ValueError(f"Invalid JSON in {manifest_path}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ValueError(f"{manifest_path}: root must be a JSON object")
+
+    schema_version = int(data.get("schema_version", 1))
+    if schema_version != 1:
+        raise ValueError(f"{manifest_path}: unsupported schema_version={schema_version}")
+
+    slug = str(data.get("slug", "")).strip()
+    if not SLUG_RE.match(slug):
+        raise ValueError(f"{manifest_path}: invalid slug {slug!r}")
+
+    title = str(data.get("title", slug)).strip() or slug
+
+    motion_id = data.get("motion_id")
+    if not isinstance(motion_id, int) or isinstance(motion_id, bool):
+        raise ValueError(f"{manifest_path}: motion_id must be an integer")
+    if not (CUSTOM_ID_MIN <= motion_id <= CUSTOM_ID_MAX):
+        raise ValueError(
+            f"{manifest_path}: motion_id={motion_id} out of reserved custom range "
+            f"{CUSTOM_ID_MIN}..{CUSTOM_ID_MAX}"
+        )
+
+    mba = str(data.get("mba", "")).strip()
+    if not SAFE_FILE_RE.match(mba) or not mba.endswith(".mba"):
+        raise ValueError(f"{manifest_path}: invalid mba filename {mba!r}")
+    if not (bundle_dir / mba).is_file():
+        raise ValueError(f"{manifest_path}: mba file not found: {bundle_dir / mba}")
+
+    wav = str(data.get("wav", "") or "").strip()
+    if wav:
+        if not SAFE_FILE_RE.match(wav) or not wav.endswith(".wav"):
+            raise ValueError(f"{manifest_path}: invalid wav filename {wav!r}")
+        if not (bundle_dir / wav).is_file():
+            raise ValueError(f"{manifest_path}: wav file not found: {bundle_dir / wav}")
+
+    duration_s = float(data.get("duration_s", 0.0))
+    if duration_s < 0.0:
+        raise ValueError(f"{manifest_path}: duration_s must be >= 0")
+
+    counter_safe = bool(data.get("counter_safe", False))
+    floor_radius_m = float(data.get("floor_radius_m", 0.0 if counter_safe else 0.2))
+    if floor_radius_m < 0.0:
+        raise ValueError(f"{manifest_path}: floor_radius_m must be >= 0")
+
+    bpm = float(data.get("bpm", 0.0))
+    led_theme = str(data.get("led_theme", "") or "").strip()
+    end_heading_lag_deg = float(data.get("end_heading_lag_deg", 0.0))
+
+    raw_pools = data.get("pools", [])
+    if not isinstance(raw_pools, list):
+        raise ValueError(f"{manifest_path}: pools must be a list")
+    pools: list[str] = []
+    for p in raw_pools:
+        ps = str(p).strip()
+        if ps not in ALLOWED_POOLS:
+            raise ValueError(f"{manifest_path}: unsupported pool {ps!r} (allowed: {ALLOWED_POOLS})")
+        if ps not in pools:
+            pools.append(ps)
+
+    weight = float(data.get("weight", 100.0))
+    if weight <= 0.0:
+        raise ValueError(f"{manifest_path}: weight must be > 0")
+
+    notes = str(data.get("notes", "") or "").strip()
+
+    return DanceBundle(
+        schema_version=schema_version,
+        slug=slug,
+        title=title,
+        motion_id=motion_id,
+        mba=mba,
+        wav=wav,
+        duration_s=duration_s,
+        counter_safe=counter_safe,
+        floor_radius_m=floor_radius_m,
+        bpm=bpm,
+        led_theme=led_theme,
+        end_heading_lag_deg=end_heading_lag_deg,
+        pools=tuple(pools),
+        weight=weight,
+        notes=notes,
+        bundle_dir=str(bundle_dir),
+    )
+
+
+def discover_bundles(dances_dir: Path) -> list[DanceBundle]:
+    if not dances_dir.is_dir():
+        return []
+    bundles: list[DanceBundle] = []
+    seen_ids: dict[int, str] = {}
+    seen_slugs: set[str] = set()
+    for child in sorted(dances_dir.iterdir()):
+        if not child.is_dir() or not (child / "dance.json").is_file():
+            continue
+        b = load_dance_bundle(child)
+        if b.motion_id in seen_ids:
+            raise ValueError(
+                f"Duplicate motion_id={b.motion_id} between {seen_ids[b.motion_id]!r} and {b.slug!r}"
+            )
+        if b.slug in seen_slugs:
+            raise ValueError(f"Duplicate slug {b.slug!r}")
+        seen_ids[b.motion_id] = b.slug
+        seen_slugs.add(b.slug)
+        bundles.append(b)
+    bundles.sort(key=lambda x: (x.motion_id, x.slug))
+    return bundles
+
+
+def load_pool_policy(etc_dir: Path) -> dict[str, dict[str, Any]]:
+    path = etc_dir / "dance_pools.json"
+    if not path.is_file():
+        return {}
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        return {}
+    return data
+
+
+def save_pool_policy(etc_dir: Path, policy: dict[str, dict[str, Any]]) -> None:
+    etc_dir.mkdir(parents=True, exist_ok=True)
+    path = etc_dir / "dance_pools.json"
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(policy, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _copy_if_changed(src: Path, dst: Path) -> bool:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    st = src.stat()
+    if dst.is_file():
+        dst_st = dst.stat()
+        if dst_st.st_size == st.st_size and int(dst_st.st_mtime) == int(st.st_mtime):
+            return False
+    tmp = dst.with_name(dst.name + ".tmp")
+    shutil.copy2(src, tmp)
+    os.replace(tmp, dst)
+    return True
+
+
+def _resolve_pool_motions(
+    pool_id: str,
+    bundles: list[DanceBundle],
+    policy: dict[str, dict[str, Any]],
+) -> list[str] | None:
+    """Return custom motion list for pool_id, or None to keep stock pool untouched."""
+    rule = policy.get(pool_id)
+    by_slug = {b.slug: b for b in bundles}
+
+    if rule is not None:
+        mode = str(rule.get("mode", "stock"))
+        if mode == "stock":
+            return None
+        if mode == "pin":
+            slug = str(rule.get("slug", ""))
+            b = by_slug.get(slug)
+            if b is None:
+                return None
+            return [b.motion_relpath]
+        if mode == "pool":
+            allow_floor = bool(rule.get("allow_floor", False))
+            selected = [
+                b for b in bundles
+                if (allow_floor or b.counter_safe) and (pool_id in b.pools or not any(pool_id in x.pools for x in bundles))
+            ]
+            return [b.motion_relpath for b in selected] if selected else None
+        if mode == "all":
+            allow_floor = bool(rule.get("allow_floor", False))
+            selected = [b for b in bundles if (allow_floor or b.counter_safe)]
+            return [b.motion_relpath for b in selected] if selected else None
+        return None
+
+    # No explicit override in dance_pools.json: honor bundles declaring this pool in dance.json
+    # (enforcing counter_safe=True for head-press 203 by default).
+    declared = [
+        b for b in bundles
+        if pool_id in b.pools and (pool_id != "203" or b.counter_safe)
+    ]
+    return [b.motion_relpath for b in declared] if declared else None
+
+
+def build_synced_motion_config(
+    stock_cfg: dict[str, Any],
+    bundles: list[DanceBundle],
+    policy: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    """Generate a clean motion_config.json from pristine stock config + custom bundles."""
+    cfg = json.loads(json.dumps(stock_cfg))  # deep copy
+    mappings = [
+        m for m in cfg.get("mappings", [])
+        if not (isinstance(m.get("id"), int) and CUSTOM_ID_MIN <= m["id"] <= CUSTOM_ID_MAX)
+    ]
+
+    # Apply pool overrides (203, 101, 102) cleanly onto stock mapping entries
+    for pool_id in ALLOWED_POOLS:
+        custom_motions = _resolve_pool_motions(pool_id, bundles, policy)
+        if custom_motions is None:
+            continue
+        pid_int = int(pool_id)
+        for m in mappings:
+            if m.get("id") == pid_int:
+                m["enabled"] = True
+                m["motions"] = custom_motions
+                # Prevent head-press (203) from restarting a song already playing so
+                # beni-gesture-follow's head-press stop toggle can stop it cleanly.
+                if pool_id in ("203", "101"):
+                    m["same_priority_preempt"] = False
+                break
+
+    # Append deterministic 1-to-1 mappings for every custom dance (9000..9999)
+    for b in bundles:
+        mappings.append(
+            {
+                "id": b.motion_id,
+                "key": f"custom_dance_{b.slug}",
+                "enabled": True,
+                "motions": [b.motion_relpath],
+                "cooldown_ms": 0,
+                "priority": 30,
+                "same_priority_preempt": False,
+            }
+        )
+
+    cfg["mappings"] = mappings
+    return cfg
+
+
+def build_motion_play_cmd_packet(
+    seq: int,
+    motion_id: int,
+    *,
+    action: int = 1,
+    target_id: int = 0,
+    source_id: int = 0x0A,
+    mono_ns: int | None = None,
+    real_ns: int | None = None,
+) -> bytes:
+    """Build stock-exact 64-byte /cmd/motion/play_cmd wire packet (action: 1=play, 0=stop)."""
+    if mono_ns is None:
+        mono_ns = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
+    if real_ns is None:
+        real_ns = time.time_ns()
+    hdr = struct.pack(
+        "<4BIIIQQQ",
+        0x01, 0x02, 0x01, 0x00,
+        source_id & 0xFFFFFFFF,
+        seq & 0xFFFFFFFF,
+        24,
+        mono_ns,
+        real_ns,
+        real_ns,
+    )
+    body = struct.pack(
+        "<B3xIB3xIfI",
+        action & 0xFF,
+        motion_id & 0xFFFFFFFF,
+        1 if action == 1 else 0,
+        target_id & 0xFFFFFFFF,
+        0.0,
+        0,
+    )
+    pkt = hdr + body
+    assert len(pkt) == 64
+    return pkt
+
+
+def _build_md_env() -> dict[str, str]:
+    env = dict(os.environ)
+    libs = ["/md/lib", "/usr/hobot/lib"]
+    deps = Path("/md/deps")
+    if deps.is_dir():
+        libs.extend(str(p) for p in sorted(deps.glob("*/lib")) if p.is_dir())
+    if env.get("LD_LIBRARY_PATH"):
+        libs.append(env["LD_LIBRARY_PATH"])
+    env["LD_LIBRARY_PATH"] = ":".join(libs)
+    return env
+
+
+def _is_proc_running(name: str) -> bool:
+    return subprocess.run(["pidof", name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+
+
+def sync_dances(
+    *,
+    dances_dir: Path,
+    etc_dir: Path,
+    md_etc_dir: Path,
+    restart: bool = True,
+) -> dict[str, Any]:
+    live_cfg_path = md_etc_dir / "motion_config.json"
+    stock_cfg_path = md_etc_dir / "motion_config_stock.json"
+
+    if not stock_cfg_path.is_file():
+        if not live_cfg_path.is_file():
+            raise FileNotFoundError(f"Neither {stock_cfg_path} nor {live_cfg_path} exists")
+        shutil.copy2(live_cfg_path, stock_cfg_path)
+
+    stock_cfg = json.loads(stock_cfg_path.read_text(encoding="utf-8"))
+    bundles = discover_bundles(dances_dir)
+    policy = load_pool_policy(etc_dir)
+
+    copied = 0
+    warnings: list[str] = []
+    for b in bundles:
+        bdir = Path(b.bundle_dir)
+        mba_src = bdir / b.mba
+        warnings.extend(validate_mba_file(mba_src, expected_wav=b.wav))
+        mba_dst = md_etc_dir / "motions" / str(b.motion_id) / b.mba
+        if _copy_if_changed(mba_src, mba_dst):
+            copied += 1
+        if b.wav:
+            wav_src = bdir / b.wav
+            wav_dst = md_etc_dir / "motion_audio_resource" / b.wav
+            if _copy_if_changed(wav_src, wav_dst):
+                copied += 1
+
+    new_cfg = build_synced_motion_config(stock_cfg, bundles, policy)
+    rendered = json.dumps(new_cfg, indent=2) + "\n"
+    changed_cfg = (not live_cfg_path.is_file()) or (live_cfg_path.read_text(encoding="utf-8") != rendered)
+
+    if changed_cfg:
+        tmp = live_cfg_path.with_suffix(".json.tmp")
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(rendered)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, live_cfg_path)
+
+    restarted = False
+    if restart and (changed_cfg or copied > 0) and _is_proc_running("md_function_v2"):
+        if Path("/usr/bin/mdctl.sh").exists():
+            subprocess.run(["/usr/bin/mdctl.sh", "restart", "md_function_v2"], check=False)
+            restarted = True
+
+    return {
+        "bundles": len(bundles),
+        "files_copied": copied,
+        "config_changed": changed_cfg,
+        "restarted_md_function_v2": restarted,
+        "warnings": warnings,
+    }
+
+
+def cmd_list(args: argparse.Namespace) -> int:
+    bundles = discover_bundles(args.dances_dir)
+    policy = load_pool_policy(args.etc_dir)
+    active_203 = _resolve_pool_motions("203", bundles, policy) or []
+    active_101 = _resolve_pool_motions("101", bundles, policy) or []
+
+    if args.json:
+        payload = {
+            "dances": [
+                {
+                    **b.to_public_dict(),
+                    "in_active_203": b.motion_relpath in active_203,
+                    "in_active_101": b.motion_relpath in active_101,
+                }
+                for b in bundles
+            ],
+            "pool_policy": policy,
+            "active_pools": {
+                "203": active_203 or "stock",
+                "101": active_101 or "stock",
+            },
+        }
+        print(json.dumps(payload, indent=2))
+        return 0
+
+    if not bundles:
+        print(f"No custom dances installed in {args.dances_dir}")
+        return 0
+
+    print(f"{'ID':<6} {'SLUG':<16} {'TITLE':<22} {'DUR':>6} {'SAFE':<7} {'RAD':>6} {'BPM':>5} {'203':<4}")
+    print("-" * 78)
+    for b in bundles:
+        safe_s = "counter" if b.counter_safe else "floor"
+        in203 = "YES" if b.motion_relpath in active_203 else "-"
+        print(
+            f"{b.motion_id:<6} {b.slug:<16} {b.title[:22]:<22} {b.duration_s:>5.1f}s "
+            f"{safe_s:<7} {b.floor_radius_m:>5.2f}m {b.bpm:>5.0f} {in203:<4}"
+        )
+    return 0
+
+
+def cmd_install(args: argparse.Namespace) -> int:
+    src_dir = Path(args.bundle_dir).resolve()
+    b = load_dance_bundle(src_dir)
+    warnings = validate_mba_file(src_dir / b.mba, expected_wav=b.wav)
+    for w in warnings:
+        print(f"[beni-dance] WARNING: {w}", file=sys.stderr)
+
+    # Check for motion_id collision with any other installed slug
+    for existing in discover_bundles(args.dances_dir):
+        if existing.motion_id == b.motion_id and existing.slug != b.slug:
+            raise ValueError(
+                f"motion_id={b.motion_id} already owned by {existing.slug!r}; choose a different ID"
+            )
+
+    dst_dir = args.dances_dir / b.slug
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    _copy_if_changed(src_dir / "dance.json", dst_dir / "dance.json")
+    _copy_if_changed(src_dir / b.mba, dst_dir / b.mba)
+    if b.wav:
+        _copy_if_changed(src_dir / b.wav, dst_dir / b.wav)
+
+    print(f"[beni-dance] Installed {b.slug} (id={b.motion_id}, counter_safe={b.counter_safe}, radius={b.floor_radius_m:.2f}m) -> {dst_dir}")
+    if not args.no_sync:
+        res = sync_dances(
+            dances_dir=args.dances_dir,
+            etc_dir=args.etc_dir,
+            md_etc_dir=args.md_etc_dir,
+            restart=not args.no_restart,
+        )
+        print(f"[beni-dance] Synced: {json.dumps(res)}")
+    return 0
+
+
+def cmd_remove(args: argparse.Namespace) -> int:
+    dst_dir = args.dances_dir / args.slug
+    if not dst_dir.is_dir():
+        print(f"[beni-dance] Not installed: {args.slug}", file=sys.stderr)
+        return 1
+    shutil.rmtree(dst_dir)
+    print(f"[beni-dance] Removed {args.slug}")
+    if not args.no_sync:
+        res = sync_dances(
+            dances_dir=args.dances_dir,
+            etc_dir=args.etc_dir,
+            md_etc_dir=args.md_etc_dir,
+            restart=not args.no_restart,
+        )
+        print(f"[beni-dance] Synced: {json.dumps(res)}")
+    return 0
+
+
+def cmd_pin(args: argparse.Namespace) -> int:
+    pool_id = str(args.pool_id)
+    if pool_id not in ALLOWED_POOLS:
+        print(f"[beni-dance] Unsupported pool {pool_id!r}; allowed: {ALLOWED_POOLS}", file=sys.stderr)
+        return 2
+
+    target = str(args.target).strip()
+    policy = load_pool_policy(args.etc_dir)
+    bundles = discover_bundles(args.dances_dir)
+    by_slug = {b.slug: b for b in bundles}
+
+    if target == "stock":
+        policy[pool_id] = {"mode": "stock"}
+    elif target == "pool":
+        policy[pool_id] = {"mode": "pool", "allow_floor": bool(args.allow_floor)}
+    elif target == "all":
+        if pool_id == "203" and not args.allow_floor:
+            print(
+                "[beni-dance] Refusing to include floor-glide dances in head-press pool 203 "
+                "without --allow-floor (safety guard for countertops).",
+                file=sys.stderr,
+            )
+            return 2
+        policy[pool_id] = {"mode": "all", "allow_floor": bool(args.allow_floor)}
+    else:
+        b = by_slug.get(target)
+        if b is None:
+            print(f"[beni-dance] Unknown dance slug {target!r}", file=sys.stderr)
+            return 2
+        if pool_id == "203" and not b.counter_safe and not args.allow_floor:
+            print(
+                f"[beni-dance] Refusing to pin floor-only dance {b.slug!r} "
+                f"(floor_radius_m={b.floor_radius_m:.2f}m) to head-press 203 without --allow-floor.",
+                file=sys.stderr,
+            )
+            return 2
+        policy[pool_id] = {"mode": "pin", "slug": b.slug, "allow_floor": bool(args.allow_floor)}
+
+    save_pool_policy(args.etc_dir, policy)
+    print(f"[beni-dance] Pool {pool_id} policy updated: {policy[pool_id]}")
+    if not args.no_sync:
+        res = sync_dances(
+            dances_dir=args.dances_dir,
+            etc_dir=args.etc_dir,
+            md_etc_dir=args.md_etc_dir,
+            restart=not args.no_restart,
+        )
+        print(f"[beni-dance] Synced: {json.dumps(res)}")
+    return 0
+
+
+def cmd_sync(args: argparse.Namespace) -> int:
+    res = sync_dances(
+        dances_dir=args.dances_dir,
+        etc_dir=args.etc_dir,
+        md_etc_dir=args.md_etc_dir,
+        restart=not args.no_restart,
+    )
+    for w in res["warnings"]:
+        print(f"[beni-dance] WARNING: {w}", file=sys.stderr)
+    print(json.dumps(res, indent=2))
+    return 0
+
+
+def cmd_play(args: argparse.Namespace) -> int:
+    target = str(args.target).strip()
+    motion_id: int | None = None
+    if target.isdigit():
+        motion_id = int(target)
+    else:
+        for b in discover_bundles(args.dances_dir):
+            if b.slug == target:
+                motion_id = b.motion_id
+                break
+    if motion_id is None:
+        print(f"[beni-dance] Unknown dance {target!r}", file=sys.stderr)
+        return 2
+
+    pkt = build_motion_play_cmd_packet(seq=1, motion_id=motion_id)
+    proc = subprocess.run(
+        [
+            "/md/bin/md_busmon",
+            "topic",
+            "publish",
+            "-t",
+            "/cmd/motion/play_cmd",
+            "--stdin-hex",
+            "--on-full",
+            "drop",
+        ],
+        input=(pkt.hex() + "\n").encode(),
+        env=_build_md_env(),
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        timeout=3,
+        check=False,
+    )
+    if proc.returncode != 0:
+        err = (proc.stderr or b"").decode(errors="replace").strip()
+        print(f"[beni-dance] Failed to publish motion_id={motion_id}: {err}", file=sys.stderr)
+        return 1
+    print(f"[beni-dance] Triggered motion_id={motion_id} ({target})")
+    return 0
+
+
+def cmd_stop(args: argparse.Namespace) -> int:
+    pkt = build_motion_play_cmd_packet(seq=1, motion_id=0, action=0)
+    proc = subprocess.run(
+        [
+            "/md/bin/md_busmon",
+            "topic",
+            "publish",
+            "-t",
+            "/cmd/motion/play_cmd",
+            "--stdin-hex",
+            "--on-full",
+            "drop",
+        ],
+        input=(pkt.hex() + "\n").encode(),
+        env=_build_md_env(),
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        timeout=3,
+        check=False,
+    )
+    if proc.returncode != 0:
+        err = (proc.stderr or b"").decode(errors="replace").strip()
+        print(f"[beni-dance] Failed to stop motion: {err}", file=sys.stderr)
+        return 1
+    print("[beni-dance] Sent global motion STOP (action=0)")
+    return 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Custom dance bundle manager & jukebox CLI for Beni.")
+    ap.add_argument("--dances-dir", type=Path, default=DEFAULT_DANCES_DIR)
+    ap.add_argument("--etc-dir", type=Path, default=DEFAULT_ETC_DIR)
+    ap.add_argument("--md-etc-dir", type=Path, default=DEFAULT_MD_ETC_DIR)
+
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p_list = sub.add_parser("list", help="List installed custom dance bundles")
+    p_list.add_argument("--json", action="store_true", help="Output machine-readable JSON")
+    p_list.set_defaults(func=cmd_list)
+
+    p_inst = sub.add_parser("install", help="Validate & install a dance bundle directory")
+    p_inst.add_argument("bundle_dir", help="Directory containing dance.json + .mba (+ .wav)")
+    p_inst.add_argument("--no-sync", action="store_true")
+    p_inst.add_argument("--no-restart", action="store_true")
+    p_inst.set_defaults(func=cmd_install)
+
+    p_rm = sub.add_parser("remove", help="Remove an installed dance bundle by slug")
+    p_rm.add_argument("slug")
+    p_rm.add_argument("--no-sync", action="store_true")
+    p_rm.add_argument("--no-restart", action="store_true")
+    p_rm.set_defaults(func=cmd_remove)
+
+    p_pin = sub.add_parser("pin", help="Pin a pool (203/101/102) to <slug>, 'pool', 'all', or 'stock'")
+    p_pin.add_argument("pool_id", choices=ALLOWED_POOLS)
+    p_pin.add_argument("target", help="<slug>, 'pool' (counter-safe), 'all', or 'stock'")
+    p_pin.add_argument("--allow-floor", action="store_true", help="Allow floor-glide dances on head-press 203")
+    p_pin.add_argument("--no-sync", action="store_true")
+    p_pin.add_argument("--no-restart", action="store_true")
+    p_pin.set_defaults(func=cmd_pin)
+
+    p_sync = sub.add_parser("sync", help="Sync all installed dance bundles into /md/etc & motion_config.json")
+    p_sync.add_argument("--no-restart", action="store_true")
+    p_sync.set_defaults(func=cmd_sync)
+
+    p_play = sub.add_parser("play", help="Trigger a dance immediately by slug or motion_id")
+    p_play.add_argument("target", help="Dance slug or numeric motion_id (e.g. mexican_hat or 9001)")
+    p_play.set_defaults(func=cmd_play)
+
+    p_stop = sub.add_parser("stop", help="Stop any currently playing dance/motion smoothly")
+    p_stop.set_defaults(func=cmd_stop)
+
+    args = ap.parse_args()
+    try:
+        return args.func(args)
+    except Exception as exc:
+        print(f"[beni-dance] ERROR: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
