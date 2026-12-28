@@ -177,12 +177,10 @@ def test_play_cmd_packet_layout():
     assert struct.unpack_from("<I", pkt, 44)[0] == 9001
 
 
-def test_repo_dances_catalog_valid_and_no_wavs():
+def test_repo_dances_catalog_valid_and_complete():
     dances_root = ROOT / "dances"
     assert dances_root.is_dir()
-    # Copyright guard: never commit .wav files into dances/
-    assert list(dances_root.rglob("*.wav")) == []
-    bundles = mod.discover_bundles(dances_root, require_wav=False)
+    bundles = mod.discover_bundles(dances_root, require_wav=True)
     assert len(bundles) == 8
     for b in bundles:
         warnings = mod.validate_mba_file(Path(b.bundle_dir) / b.mba, expected_wav=b.wav)

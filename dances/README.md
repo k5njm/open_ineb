@@ -1,8 +1,6 @@
 # Community Custom Dances for Beni (`dances/`)
 
-Self-contained custom `MBA1` dance choreographies and `dance.json` manifests (`schema_version: 1`) for **Mondo Robotics Beni** (`LZ110`, `V26.12` overlay), managed on-device via [`tools/device_opt/beni-dance`](../tools/device_opt/beni-dance).
-
-> **Audio & Copyright Note:** This repository distributes **only the original choreography (`.mba`, including 50 Hz body/gimbal motion tracks and 14-pixel RGBW eye animations) and `dance.json` metadata**. Copyrighted music `.wav` files are never committed (`dances/**/*.wav` is gitignored). Supply your own 48 kHz mono `S16_LE` WAV matching the `wav` filename in each `dance.json` — or install with `--allow-missing-wav` to run the choreography silently.
+Self-contained custom `MBA1` dance choreographies, matched 48 kHz mono `S16_LE` `.wav` audio tracks, and `dance.json` manifests (`schema_version: 1`) for **Mondo Robotics Beni** (`LZ110`, `V26.12` overlay), managed on-device via [`tools/device_opt/beni-dance`](../tools/device_opt/beni-dance).
 
 ---
 
@@ -25,21 +23,14 @@ All 8 routines have **`jump = 0`** and return near their starting spot; `9001` (
 
 ## Installing on Your Beni
 
-1. **(Optional) Add matching 48 kHz mono WAV audio** into each dance directory using `ffmpeg` (matching the `wav` filename in `dance.json`, loudness-matched around `-14 LUFS`):
-   ```bash
-   ffmpeg -i your_track.mp3 -t 29.88 -ar 48000 -ac 1 -c:a pcm_s16le \
-     dances/daftpunk/beni_9003_daftpunk.wav
-   ```
-
-2. **Copy `beni-dance` and your dance bundles onto Beni:**
+1. **Copy `beni-dance` and all 8 turnkey dance bundles onto Beni:**
    ```bash
    scp -O tools/device_opt/beni-dance beni:/blackbox/opt/bin/
    tar -C dances -cf - . | ssh beni 'mkdir -p /blackbox/opt/share/dances && tar -xf - -C /blackbox/opt/share/dances'
-   ssh beni 'chmod +x /blackbox/opt/bin/beni-dance && /blackbox/opt/bin/beni-dance sync --allow-missing-wav'
+   ssh beni 'chmod +x /blackbox/opt/bin/beni-dance && /blackbox/opt/bin/beni-dance sync'
    ```
-   *(Drop `--allow-missing-wav` once you've added your `.wav` files to verify every soundtrack is present!)*
 
-3. **Play, pin, or stop anytime:**
+2. **Play, pin, or stop anytime:**
    ```bash
    # Trigger any dance directly on demand (in Ego Mode)
    ssh beni '/blackbox/opt/bin/beni-dance play daftpunk'

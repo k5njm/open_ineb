@@ -217,4 +217,3 @@ All custom behaviors live cleanly on the persistent `/blackbox/opt/` partition (
   - `beni-dance pin <203|101|102> <slug|pool|all|stock> [--allow-floor]` — pin a single favorite, cycle all counter-safe routines (`pool`), include bounded floor-glide dances (`--allow-floor`), or revert cleanly to `stock`
   - `beni-dance play <slug|id>` / `beni-dance stop` — trigger any dance directly or smoothly stop the active dance via 64-byte `/cmd/motion/play_cmd`
 - **Countertop safety guard:** Head Press (`203`) rejects `counter_safe: false` floor-glide routines unless `--allow-floor` is explicitly passed; Open Palm (`101`, `≤ 1.5 m`) permits bounded floor-glide routines natively.
-- **Sharing community dances:** Share `.mba` choreography files and `dance.json` manifests freely — keep copyrighted `.wav` audio tracks local (users drop their own 48 kHz mono S16_LE WAV matching `dance.json`'s `wav` filename into the bundle folder).
