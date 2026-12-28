@@ -44,24 +44,36 @@ start_gadget() {
 
     sleep 1
     IFACE="$(cat "$G/functions/ecm.usb0/ifname" 2>/dev/null || true)"
-    if [ -z "$IFACE" ] || [ "$IFACE" = "usb0" ]; then
-        echo "ERROR: unexpected gadget ifname=\"$IFACE\" (refusing to touch usb0)" >&2
+    NET_PATH="$(readlink -f "/sys/class/net/$IFACE" 2>/dev/null || true)"
+    if [ -z "$IFACE" ]; then
+        echo "ERROR: gadget ecm.usb0 did not expose a network interface" >&2
         exit 1
     fi
+    case "$NET_PATH" in
+        *"/${UDC}/"*) ;;
+        *)
+            echo "ERROR: unexpected gadget ifname=\"$IFACE\" ($NET_PATH not under $UDC)" >&2
+            exit 1
+            ;;
+    esac
 
     ip addr flush dev "$IFACE" 2>/dev/null || true
     ip addr add "$IP_CIDR" dev "$IFACE"
     ip link set "$IFACE" up
 
     {
-        cat /md/etc/dnsmasq.conf
+        grep -v "^dhcp-range=set:${IFACE}," /md/etc/dnsmasq.conf
         echo ""
         echo "dhcp-range=set:${IFACE},10.66.0.10,10.66.0.50,255.255.255.0,12h"
         echo "dhcp-option=tag:${IFACE},3"
     } > "$CONF"
 
     killall dnsmasq 2>/dev/null || true
-    sleep 1
+    i=0
+    while pidof dnsmasq >/dev/null 2>&1 && [ $i -lt 20 ]; do
+        sleep 0.1
+        i=$((i + 1))
+    done
     /usr/sbin/dnsmasq -C "$CONF"
 
     echo "USB-C Ethernet UP: iface=$IFACE ip=$IP_CIDR dhcp=10.66.0.10-50 (no default route)"
@@ -69,12 +81,17 @@ start_gadget() {
 
 stop_gadget() {
     killall dnsmasq 2>/dev/null || true
+    i=0
+    while pidof dnsmasq >/dev/null 2>&1 && [ $i -lt 20 ]; do
+        sleep 0.1
+        i=$((i + 1))
+    done
     rm -f "$CONF"
     if [ -f "$G/UDC" ] && [ -n "$(cat "$G/UDC" 2>/dev/null)" ]; then
         echo "" > "$G/UDC"
     fi
     if [ -f "$STOCK_G/UDC" ]; then
-        echo "$UDC" > "$STOCK_G/UDC" || true
+        echo "$UDC" > "$STOCK_G/UDC" 2>/dev/null || true
     fi
     /usr/sbin/dnsmasq -C /md/etc/dnsmasq.conf || true
     echo "USB-C Ethernet STOPPED (stock g_usb2 + dnsmasq restored)"

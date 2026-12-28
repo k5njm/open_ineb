@@ -16,14 +16,15 @@ Hardware-verified, reversible utilities for a [Latchkey](https://github.com/a-bi
 | [`beni-eye-viz`](beni-eye-viz) | `/blackbox/opt/bin/beni-eye-viz` | Live 30 Hz music visualizer on Beni's 14 SK6812 RGBW eye LEDs driven by `md_audio`'s 50 Hz LSTM+DBN beat tracker (`/status/audio/rhythm`), smoothly cross-fading between Radial Beat Bloom, 3-Row Dual-Eye VU Meter, and BPM-Locked Comet Spinner. |
 | [`a350-power`](a350-power) | `/blackbox/opt/bin/a350-power` | Standalone A350 camera SoC power control (`off\|on\|status`) via Mondo's exact `libmd_peripheral` GPIO sequence (`gpio498/362/467/466`). |
 | [`desk-mode`](desk-mode) | `/blackbox/opt/bin/desk-mode` | Low-power SSH-accessible standby (`on [--deep]\|off\|status`). Drops heavy `/md` daemons, switches CPU/BPU/GPU/DDR to `powersave`, optionally powers off A350 (`--deep`). |
-| [`join-wifi`](join-wifi) | `/blackbox/opt/bin/join-wifi` | Joins home Wi-Fi STA on `wlan0` using `/blackbox/opt/etc/wifi.conf` (`0600`). |
-| [`usb-net-gadget`](usb-net-gadget) | `/blackbox/opt/bin/usb-net-gadget` | Opt-in USB-C CDC-ECM Ethernet (`10.66.0.1/24` + non-default-route DHCP via `dnsmasq`) on external USB-C (`35300000.usb`). Leaves internal A350 `usb0` untouched. |
+| [`join-wifi`](join-wifi) | `/blackbox/opt/bin/join-wifi` | Joins configured Wi-Fi STA on `wlan0` using `/blackbox/opt/etc/wifi.conf` (`0600`), with priority-ordered multi-SSID support (`WIFI_SSID` + optional `WIFI_SSID_2..5`). |
+| [`usb-net-gadget`](usb-net-gadget) | `/blackbox/opt/bin/usb-net-gadget` | Opt-in USB-C CDC-ECM Ethernet (`10.66.0.1/24` + non-default-route DHCP via `dnsmasq`) on external USB-C (`35300000.usb`). Verifies sysfs UDC ownership so internal links are never touched. |
 | [`boot-profile`](boot-profile) | `/blackbox/opt/bin/boot-profile` | Zero-dep boot timeline waterfall profiler (`/run/md_startup_timeline`, `/proc/<pid>/stat` start times, Wi-Fi `dmesg` milestones, and `/tmp/opt_init.log`). |
 | [`v26-12-overlay`](v26-12-overlay) | `/blackbox/opt/bin/v26-12-overlay` | Fast single-boot parallel writable `/blackbox/overlays/v26_12_custom_md.img` + `/etc/version` manager (`mount-only\|start\|stop\|status [--no-net]`). |
 | [`init.d/runner.sh`](init.d/runner.sh) | `/blackbox/opt/init.d/runner.sh` | Detached boot-hook dispatcher invoked from `hbre_a`. |
 | [`init.d/10-v26-12-overlay.sh`](init.d/10-v26-12-overlay.sh) | `/blackbox/opt/init.d/10-v26-12-overlay.sh` | Fast single-boot `V26.12` overlay activator (gated by `/blackbox/overlays/enable_v26_12`). Pre-mounts `V26.12` at `S90cam-service` before `S98usb_host`/`S99md_app_startup.sh`, fans out all 20 autostart apps in parallel (`~9.3 s` uptime, SSH ready in `~15 s` uptime), defers if an OTA migration is pending, and auto-falls back to stock `V26.11` on error. |
 | [`init.d/15-wakeup-stretch.sh`](init.d/15-wakeup-stretch.sh) | `/blackbox/opt/init.d/15-wakeup-stretch.sh` | Opt-in non-blocking auto-stand & morning stretch hook on boot (gated by `/blackbox/opt/etc/enable_auto_wakeup`). |
-| [`init.d/20-net-sta-softap.sh`](init.d/20-net-sta-softap.sh) | `/blackbox/opt/init.d/20-net-sta-softap.sh` | Auto-joins home Wi-Fi (`wlan0`) + launches channel-synced SoftAP (`wlan1` `192.168.7.1`) simultaneously, with post-settle guard and automatic fallback to standalone SoftAP when away from home. |
+| [`init.d/20-net-sta-softap.sh`](init.d/20-net-sta-softap.sh) | `/blackbox/opt/init.d/20-net-sta-softap.sh` | Auto-joins configured Wi-Fi (`wlan0`) + launches channel-synced SoftAP (`wlan1` `192.168.7.1`) simultaneously, with post-settle guard and automatic fallback to standalone SoftAP when away from home. |
+| [`init.d/25-usb-net-gadget.sh`](init.d/25-usb-net-gadget.sh) | `/blackbox/opt/init.d/25-usb-net-gadget.sh` | Opt-in non-blocking autostart for USB-C CDC-ECM Ethernet (`10.66.0.1/24`) on boot (gated by `/blackbox/opt/etc/enable_usb_net`). |
 | [`init.d/30-btn-daemon.sh`](init.d/30-btn-daemon.sh) | `/blackbox/opt/init.d/30-btn-daemon.sh` | Autostarts `beni-btn-daemon` on boot for power-button double-tap (`beni-studio`) and triple-tap (`desk-mode`) control. |
 | [`init.d/35-gesture-follow.sh`](init.d/35-gesture-follow.sh) | `/blackbox/opt/init.d/35-gesture-follow.sh` | Opt-in autostart for `beni-gesture-follow` (gated by `/blackbox/opt/etc/enable_gesture_follow`). |
 | [`init.d/40-eye-viz.sh`](init.d/40-eye-viz.sh) | `/blackbox/opt/init.d/40-eye-viz.sh` | Opt-in autostart for `beni-eye-viz` auto-music eye visualizer (gated by `/blackbox/opt/etc/enable_eye_viz`). |
@@ -47,10 +48,13 @@ Hardware-verified, reversible utilities for a [Latchkey](https://github.com/a-bi
    ssh beni 'chmod 755 /blackbox/opt/bin/* /blackbox/opt/init.d/*.sh'
    ```
 
-3. **Create `/blackbox/opt/etc/wifi.conf` (`0600`) for auto-STA:**
+3. **Create `/blackbox/opt/etc/wifi.conf` (`0600`) for auto-STA (with optional travel/backup SSIDs):**
    ```sh
    WIFI_SSID="YourHomeWiFi"
    WIFI_PSK="YourWiFiPassword"
+   # Optional secondary/travel Wi-Fi (lower priority):
+   WIFI_SSID_2="YourTravelWiFi"
+   WIFI_PSK_2="YourTravelPassword"
    WIFI_COUNTRY="US"
    ```
 

@@ -1,8 +1,10 @@
 #!/bin/sh
-# Bring wlan0 onto home Wi-Fi STA cleanly using /blackbox/opt/etc/wifi.conf (0600).
-# Example /blackbox/opt/etc/wifi.conf:
-#   WIFI_SSID="YourSSID"
-#   WIFI_PSK="YourPassword"
+# Bring wlan0 onto Wi-Fi STA cleanly using /blackbox/opt/etc/wifi.conf (0600).
+# Supports primary Wi-Fi plus optional fallback SSIDs (e.g. travel router / Starlink):
+#   WIFI_SSID="YourHomeSSID"
+#   WIFI_PSK="YourHomePassword"
+#   WIFI_SSID_2="YourTravelSSID"
+#   WIFI_PSK_2="YourTravelPassword"
 #   WIFI_COUNTRY="US"
 set -e
 
@@ -24,19 +26,28 @@ killall hostapd wpa_supplicant udhcpc 2>/dev/null || true
 ip link set wlan1 down 2>/dev/null || true
 ip link set wlan0 up
 
+write_network() {
+    ssid="$1"
+    psk="$2"
+    prio="$3"
+    [ -n "$ssid" ] && [ -n "$psk" ] || return 0
+    printf 'network={\n    ssid="%s"\n    psk="%s"\n    key_mgmt=WPA-PSK\n    priority=%s\n}\n' \
+        "$ssid" "$psk" "$prio"
+}
+
 (
     umask 077
     rm -f /tmp/wpa_sta.conf
-    cat > /tmp/wpa_sta.conf <<EOF
-ctrl_interface=/var/run/wpa_supplicant
-update_config=1
-country=${WIFI_COUNTRY}
-network={
-    ssid="${WIFI_SSID}"
-    psk="${WIFI_PSK}"
-    key_mgmt=WPA-PSK
-}
-EOF
+    {
+        printf 'ctrl_interface=/var/run/wpa_supplicant\n'
+        printf 'update_config=1\n'
+        printf 'country=%s\n' "$WIFI_COUNTRY"
+        write_network "${WIFI_SSID:-}"   "${WIFI_PSK:-}"   20
+        write_network "${WIFI_SSID_2:-}" "${WIFI_PSK_2:-}" 15
+        write_network "${WIFI_SSID_3:-}" "${WIFI_PSK_3:-}" 10
+        write_network "${WIFI_SSID_4:-}" "${WIFI_PSK_4:-}" 5
+        write_network "${WIFI_SSID_5:-}" "${WIFI_PSK_5:-}" 1
+    } > /tmp/wpa_sta.conf
 )
 chmod 600 /tmp/wpa_sta.conf
 
