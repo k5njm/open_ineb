@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "slug": "mexican_hat",
+  "title": "Mexican Hat Dance",
+  "motion_id": 9001,
+  "mba": "beni_9001_mexican_hat.mba",
+  "wav": "beni_9001_mexican_hat.wav",
+  "duration_s": 26.78,
+  "counter_safe": true,
+  "floor_radius_m": 0.0,
+  "bpm": 120.0,
+  "led_theme": "tricolor_fiesta",
+  "end_heading_lag_deg": 6.2,
+  "pools": [
+    "203"
+  ],
+  "weight": 100,
+  "notes": "In-place Jarabe Tapatio (vel_x=0, jump=0); Right-Left-Right CLAP-CLAP + calibrated circle swirl + OLE finale."
+}

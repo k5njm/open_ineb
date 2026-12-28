@@ -39,7 +39,9 @@ Findings from inspecting `system.img` and `mondo.img` from the `0300` (`X5`) fir
 ## 3. On-Robot Services & IPC Architecture
 
 ### Autostarted Services (`md_app_autostart.conf`)
-`md_sys`, `md_relay`, `md_hmsd`, `md_blackbox`, `md_analytics`, `md_netmanager`, `md_videotrans`, `md_camera`, `md_audio`, `md_control`, `md_pnl`, `md_function_v2`, `md_media_server`, `md_pose_estimate`, `md_aruco_localization`, `md_gateway`, `md_upgrade`, `md_snapback`.
+`md_sys`, `md_relay`, `md_hmsd`, `md_blackbox`, `md_analytics`, `md_netmanager`, `md_videotrans`, `md_camera`, `md_audio`, `md_control`, `md_pnl`, `md_function_v2`, `md_media_server`, `md_pose_estimate`, `md_aruco_localization`, `md_gateway`, `md_upgrade`, `md_snapback` — plus two new Rust services added in **`V26.12.22.61`**:
+- **`md_open`** (`473 KB`; `/md/etc/md_open_config.json`): Mondo's **Open Access / Beni-SDK** credential & transport-security service. Reads `/private/lz100_sn_tree.json`, manages `/private/md_open/transport-security/{identity.key, identity.pub, authorizations.bin}`, and handles `/cmd/open_access/{set_enabled, credentials_req, credentials_rsp}` + `/status/open_access`.
+- **`md_admin`** (`2.0 MB`; `axum` + `rustls` + OP-TEE `TlsIdentity`): Authenticated HTTPS remote-exec service (`GET /health`, `POST /exec` accepting `{command, timeout_secs}` → `{exit_code, stdout, stderr, duration_ms}`), gated by `Authorization: Bearer` and configured via `MD_ADMIN_BIND` / `MD_ADMIN_PORT`.
 
 ### Internal & Cross-Chip Bus
 - **Intra-X5 IPC:** Shared-memory **Iceoryx2** / **FastDDS** (`ring://...`, configured in `/md/etc/*_dds_topic_config.json` and `/md/etc/fastdds_shm_profile.xml`).
