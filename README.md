@@ -65,6 +65,7 @@ Start with these three guides under [`docs/`](docs/):
 |---|---|
 | [Hardware Reference](docs/hardware.md) | SoCs, optics/cameras, MCUs, USB-C PD quirk, RGBW LEDs, AEC audio, and buses |
 | [Behaviors & Interactions](docs/behaviors.md) | Stock Ego Mode, physical detectors, HaGRID BPU gestures, wake word (`"Beni"`) & Vosk voice commands, Follow safety (`nav_level`), custom dances (`beni-dance`), and `open_ineb` behaviors |
+| [`.mba` Motion Format (`MBA1`) & Local Sim](docs/mba_format.md) | Binary `MBA1` choreography spec, channel mask bits, RLE RGBW LED track, WAV specs, and SIL architecture notes |
 | [X5 Linux OS & Services](docs/x5_os_and_services.md) | On-robot daemons, Iceoryx2/FastDDS topics, AI models, and USB gadget setup |
 | [System & Protocol Architecture](docs/architecture.md) | BLE `ProtocolV0`, local HTTP APIs, UCP + Zenoh transport, and OTA overview |
 | [UCP + Zenoh-over-UCP Protocol](docs/ucp_zenoh_protocol.md) | Byte-level UCP (`:9007`), `mdZenohOverUcp`, Zenoh Protobufs, and TUS upload |
