@@ -39,7 +39,7 @@ For full chipsets, buses, partitions, and sensor details, see the [Hardware Refe
   - **Eye LED Animation Studio** (live 20 Hz RGBW eye painting, procedural animation presets, stock-safe CSV save/restore)
   - **Blackbox Sortie Replay** & **Media Gallery** (browse/download captures + speaker soundboard)
 - **[Native Steam Deck FPV Controller (`deck_controller/`)](docs/steam_deck_controller.md)** — 1280×800 FPV cockpit for Steam Deck / desktop with live video, gamepad + back-paddle driving, offline **Beni Voice TTS** + on-screen keyboard, local media gallery, and a built-in `--mock` simulator.
-- **[On-Device Toolkit & Reversible Overlays (`tools/device_opt/`)](tools/device_opt/README.md)** — Drop-in utilities for `/blackbox/opt/` including `v26-12-overlay` (reversible `V26.12` userland on `V26.11`), `usb-net-gadget` (USB-C Ethernet), `join-wifi` (Home Wi-Fi + SoftAP), `beni-soc` (instant battery telemetry), `beni-led` CLI, `desk-mode`, and `a350-power`.
+- **[On-Device Toolkit, Custom Dances & Reversible Overlays (`tools/device_opt/`)](tools/device_opt/README.md)** — Drop-in utilities for `/blackbox/opt/` including `v26-12-overlay` (fast single-boot reversible `V26.12` userland on `V26.11`), `beni-dance` (custom `.mba` dance bundle manager, `9000–9999` registry, counter-safe Head Press & Open Palm pools), `beni-gesture-follow` (indoor X-Arms Follow, Hand-Heart greeting, and Head-Press-to-Stop), `beni-eye-viz` (30 Hz beat-reactive RGBW eye visualizer), `beni-btn-daemon` (multi-tap power-button switcher), `beni-wakeup` (morning stretch), `beni-led`, `beni-droid-voice`, `desk-mode`, `join-wifi`, `usb-net-gadget`, `beni-soc`, and `a350-power`.
 - **[Firmware Backup, Safety & Local OTA Tools (`tools/`)](docs/safe_custom_firmware_guide.md)** — Archive official firmware ([`fetch_ota.py`](tools/fetch_ota.py)), check AVB/anti-rollback safety before flashing ([`fw_safety.py`](tools/fw_safety.py)), build safe peripheral-only OTA packages ([`build_peripheral_ota.py`](tools/build_peripheral_ota.py)), and push local OTAs without the mobile app ([`ota_client.py`](tools/ota_client.py)).
 
 ---
@@ -63,7 +63,7 @@ Start with these three guides under [`docs/`](docs/):
 | Guide | What It Covers |
 |---|---|
 | [Hardware Reference](docs/hardware.md) | SoCs, optics/cameras, MCUs, USB-C PD quirk, RGBW LEDs, AEC audio, and buses |
-| [Behaviors & Interactions](docs/behaviors.md) | Stock Ego Mode, physical detectors, HaGRID BPU gestures, Follow safety (`nav_level`), and custom `open_ineb` behaviors |
+| [Behaviors & Interactions](docs/behaviors.md) | Stock Ego Mode, physical detectors, HaGRID BPU gestures, wake word (`"Beni"`) & Vosk voice commands, Follow safety (`nav_level`), custom dances (`beni-dance`), and `open_ineb` behaviors |
 | [X5 Linux OS & Services](docs/x5_os_and_services.md) | On-robot daemons, Iceoryx2/FastDDS topics, AI models, and USB gadget setup |
 | [System & Protocol Architecture](docs/architecture.md) | BLE `ProtocolV0`, local HTTP APIs, UCP + Zenoh transport, and OTA overview |
 | [UCP + Zenoh-over-UCP Protocol](docs/ucp_zenoh_protocol.md) | Byte-level UCP (`:9007`), `mdZenohOverUcp`, Zenoh Protobufs, and TUS upload |

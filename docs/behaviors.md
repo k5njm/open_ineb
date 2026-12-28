@@ -161,12 +161,13 @@ All custom behaviors live cleanly on the persistent `/blackbox/opt/` partition (
 ### 6.3 Chassis Power-Button Multi-Tap Mode Switcher
 - **Tools:** [`tools/device_opt/beni-btn-daemon`](../tools/device_opt/beni-btn-daemon) + [`tools/device_opt/init.d/30-btn-daemon.sh`](../tools/device_opt/init.d/30-btn-daemon.sh)
 - **Signal:** Watches `/dev/shm/md_bus_v2__data_key_event` filtered strictly to chassis PMU clicks (`source_id=0x05`, `key_id=1`, `rc_index=0xFF`; long-press shutdowns do not emit short clicks).
-- **Mapping** (`1.45 s` inter-tap window to accommodate the PMU's ~0.88 s click debounce):
+- **Immediate Tactile/Audible Feedback:** Every registered press plays an instant ascending C-major tone (`C5 → E5 → G5 → C6`, `<5 ms` via persistent `md_busmon` `/cmd/audio/play_file_req` in Full Mode, or direct `S32_LE` ALSA `hw:1,1` in Desk Mode) + per-tap eye color flash. Optional custom voice announcements in `/blackbox/opt/share/voice/{entering_desk_mode,waking_up,starting_beni_studio,stopping_beni_studio}.{wav,s32}` are auto-mirrored into `/tmp/beni_voice/` (for `md_audio`'s path allowlist), falling back cleanly to astromech synth chirps if absent.
+- **Mapping** (`2.10 s` inter-tap window to accommodate the PMU's ~0.88 s click debounce):
   - **1 tap:** Ignored (leaves stock behavior untouched)
-  - **2 taps:** Toggles **Beni Studio** (`:8090` / `:8443`) on/off with audio confirmation
-  - **3 taps:** Toggles **Desk Mode** (low-power SSH standby) on/off
+  - **2 taps:** Toggles **Beni Studio** (`:8090` / `:8443`) on/off
+  - **3 taps:** Toggles **Desk Mode** on/off — smoothly folds Beni into a controlled Sit pose (`beni-wakeup --sit`) before entering Desk Mode, and runs the full stand-up + morning stretch (`beni-wakeup --wait 30`) when waking back up!
 
-### 6.4 Indoor X-Arms → Follow Me & Both-Hands-Up → Stop (Full-Body Pose)
+### 6.4 Indoor X-Arms → Follow Me, Hand-Heart Greeting & Head-Press Song Stop
 - **Tools:** [`tools/device_opt/beni-gesture-follow`](../tools/device_opt/beni-gesture-follow) + [`tools/device_opt/init.d/35-gesture-follow.sh`](../tools/device_opt/init.d/35-gesture-follow.sh)
 - **Opt-in gate:** `/blackbox/opt/etc/enable_gesture_follow`
 - **How it works:**
@@ -174,8 +175,9 @@ All custom behaviors live cleanly on the persistent `/blackbox/opt/` partition (
   2. **X-Arms Geometry Detector (Start):** Reads 17-point COCO pose from `/dev/shm/md_bus_v2__data_target_person__keypoints` (~30 fps on the X5 BPU). Checks that shoulders, elbows, and wrists are confident (`c ≥ 0.35`), elbows stay on their natural sides, wrists cross past each other (`≥ 12%` of shoulder width), and forearm segments either intersect or pass within `0.55 × shoulder_width` in front of the chest (handles both diagonal X-arms and stacked folded arms), confirmed over a `0.65 s` sliding window (`≥ 65%` hits).
   3. **Indoor-Safe Follow Handoff:** Uses `libmd_param_center.so` to ensure **`function.nav_level = 2`** (Obstacle Avoidance + Auto Stair Climbing ON) and clamps **`md_function.manual.max_speed ≤ 1.2 m/s`** (clamp-down only), plays an **`excited`** astromech chirp, flashes a crisp **emerald-green** eye double pulse (`00FF6000`), and publishes a 64-byte `/cmd/motion/play_cmd` with **`motion_id = 132`** (Tail/Behind Follow; configurable to `133` Parallel or `313` `voice_follow_me`).
   4. **Session-Scoped Hands-Free Stop (`134`):** Only during an indoor follow session started by this daemon (`self_started_follow == True` and `current_mode == 1, sub_mode != 0, ego_active == 0`), raising **both hands overhead** (wrists clearly above head/shoulders and uncrossed) for `0.75 s` flashes an **amber** eye double pulse (`FF800000`), plays a **`settle`** chirp, and sends **`motion_id = 134`** (`follow_stop`, `tracking: false`) to return cleanly to Ego Mode. Outdoor/app/RC follow sessions are never intercepted.
-  5. **Hand-Heart Voice Greeting (Stationary Ego Mode):** While in Ego Mode (`ego_active == 1`), forming a **two-handed heart** at the chest (wrists brought closely together near chest centerline with elbows flared wide outward) or an **overhead big heart** (wrists close above head with elbows arched wide) for `0.65 s` pulses warm **rosy-pink** eyes (`FF286000`) and plays a custom 48 kHz voice clip from `/blackbox/opt/share/voice/companion_intro.wav` over `/cmd/audio/play_file_req` (falling back to an astromech `happy` chirp if no custom WAV is installed) — 100% stationary and completely disjoint from X-Arms and Both-Hands-Up.
-  6. **Safe Live Calibration:** Run `/blackbox/opt/bin/beni-gesture-follow --monitor` to watch live `ego_active` state and pose geometry without triggering movement.
+  5. **Hand-Heart Voice Greeting (Stationary Ego Mode):** While in Ego Mode (`ego_active == 1`), forming a **two-handed heart** at the chest (wrists brought closely together near chest centerline with elbows flared wide outward) or an **overhead big heart** (wrists close above head with elbows arched wide) for `0.65 s` pulses warm **rosy-pink** eyes (`FF286000`), temporarily mutes `md_audio` wake-word KWS (`KWS_ENABLED = 0` for clip duration + `0.7 s` so Beni never self-wakes on his own name), and plays a custom 48 kHz voice clip from `/blackbox/opt/share/voice/companion_intro.wav` (auto-staged into `/tmp/beni_voice/`) over `/cmd/audio/play_file_req` — falling back to an astromech `happy` chirp if no custom WAV is installed. 100% stationary and completely disjoint from X-Arms and Both-Hands-Up.
+  6. **Head-Press-to-Stop-Song Toggle (`203`):** Watches `/cmd/motion/play_cmd` and `/status/audio/play_file`. When any custom dance (`203`, `101`, or `9000–9999`) has been playing for `≥ 1.2 s`, a second push down on Beni's head (`motion_id = 203`) publishes a global **`action = 0` (`STOP`)** command on `/cmd/motion/play_cmd` to smoothly halt the dance and music (paired with `same_priority_preempt: false` in `beni-dance` so the duplicate `203` never restarts the song).
+  7. **Safe Live Calibration:** Run `/blackbox/opt/bin/beni-gesture-follow --monitor` to watch live `ego_active` state and pose geometry without triggering movement.
 
 ### 6.5 Live Cross-Fading Eye Music Visualizer (`beni-eye-viz`)
 - **Tools:** [`tools/device_opt/beni-eye-viz`](../tools/device_opt/beni-eye-viz) + [`tools/device_opt/init.d/40-eye-viz.sh`](../tools/device_opt/init.d/40-eye-viz.sh)
@@ -188,5 +190,31 @@ All custom behaviors live cleanly on the persistent `/blackbox/opt/` partition (
 
 ### 6.7 Custom Dance Manager & `9000–9999` Registry (`beni-dance`)
 - **Tool:** [`tools/device_opt/beni-dance`](../tools/device_opt/beni-dance)
-- **Persistent bundle layout (`/blackbox/opt/share/dances/<slug>/`):** Each custom routine ships `<file>.mba`, optional 48 kHz mono S16_LE `<file>.wav`, and a `dance.json` manifest (`schema_version: 1`, `slug`, `title`, `motion_id` in `9000..9999`, `mba`, `wav`, `duration_s`, `counter_safe`, `floor_radius_m`, `bpm`, `led_theme`, `end_heading_lag_deg`, `pools`, `weight`, `notes`).
-- **Deterministic IDs & safe pools:** `beni-dance sync` backs up stock `/md/etc/motion_config.json` once to `motion_config_stock.json`, installs every dance under its dedicated `9000..9999` mapping (triggerable on demand via `beni-dance play <slug|id>` or Beni Studio), and enforces a countertop safety guard on Head Press (`203`) — refusing floor-glide dances (`counter_safe: false`) unless `--allow-floor` is explicitly passed. `beni-dance pin 203 <slug|pool|all|stock>` switches head-press modes or reverts to stock in one command.
+- **Persistent bundle layout (`/blackbox/opt/share/dances/<slug>/`):** Survives `/md` overlay rebuilds and OTAs. Each custom routine is a self-contained folder with `<file>.mba` (`MBA1` choreography + RGBW eye track), an optional 48 kHz mono S16_LE `<file>.wav` soundtrack, and a `dance.json` manifest (`schema_version: 1`):
+  ```json
+  {
+    "schema_version": 1,
+    "slug": "example_dance",
+    "title": "Example Counter-Safe Dance",
+    "motion_id": 9001,
+    "mba": "beni_9001_example_dance.mba",
+    "wav": "beni_9001_example_dance.wav",
+    "duration_s": 28.0,
+    "counter_safe": true,
+    "floor_radius_m": 0.0,
+    "bpm": 120.0,
+    "led_theme": "warm_gold",
+    "end_heading_lag_deg": 0.0,
+    "pools": ["203"],
+    "weight": 100,
+    "notes": "Zero vel_x, zero jump, zero-net yaw."
+  }
+  ```
+- **Commands:**
+  - `beni-dance list [--json]` — show installed bundles, safety radius, BPM, and active pool status (machine-readable `--json` for web/UI jukeboxes)
+  - `beni-dance install <bundle_dir>` / `remove <slug>` — validate `MBA1` magic + embedded `/md/etc/motion_audio_resource/<wav>` reference, copy to `/blackbox/opt/share/dances/<slug>/`, and sync
+  - `beni-dance sync [--no-restart]` — backs up `/md/etc/motion_config.json` once to `motion_config_stock.json`, maps every custom dance to its own deterministic `9000–9999` ID, sets `same_priority_preempt: false` on `203` / `101` / `9000–9999` (enabling Head-Press-to-Stop), and atomically updates `/md/etc/motion_config.json`
+  - `beni-dance pin <203|101|102> <slug|pool|all|stock> [--allow-floor]` — pin a single favorite, cycle all counter-safe routines (`pool`), include bounded floor-glide dances (`--allow-floor`), or revert cleanly to `stock`
+  - `beni-dance play <slug|id>` / `beni-dance stop` — trigger any dance directly or smoothly stop the active dance via 64-byte `/cmd/motion/play_cmd`
+- **Countertop safety guard:** Head Press (`203`) rejects `counter_safe: false` floor-glide routines unless `--allow-floor` is explicitly passed; Open Palm (`101`, `≤ 1.5 m`) permits bounded floor-glide routines natively.
+- **Sharing community dances:** Share `.mba` choreography files and `dance.json` manifests freely — keep copyrighted `.wav` audio tracks local (users drop their own 48 kHz mono S16_LE WAV matching `dance.json`'s `wav` filename into the bundle folder).
